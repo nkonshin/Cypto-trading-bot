@@ -1,6 +1,6 @@
 from copytrade.model import Box, Pos
-from copytrade.parse import (find_cards, parse_balance, parse_card, parse_form, parse_number, parse_tab,
-                             parse_tpsl, valid_tpsl)
+from copytrade.parse import (find_cards, parse_balance, parse_card, parse_card_cut, parse_form, parse_number,
+                             parse_tab, parse_tpsl, valid_tpsl)
 
 
 def B(x, y, text, conf=0.99):
@@ -175,3 +175,15 @@ def test_parse_card_with_votes_overrules_panel_misread():
     assert why == "" and p.size == 0.2
     p, why = parse_card(card, sb, sym, form_lev=50, size_votes=[None, 0.6, None])     # две ошибки совпали
     assert p is None                                                                  # но плечо формы ловит
+
+
+def test_cut_card_needs_two_matching_size_reads():
+    """Обрезанная карточка: средней нет, сверки с плечом нет — объём только подтверждённым двумя чтениями."""
+    sym = B(15, 51, "BZUSDT Perpetual>")
+    boxes = [sym, B(15, 81, "Positions (BZ)"), B(100, 81, "Margin (USDT)"), B(15, 91, "60.0"), B(100, 91, "212.2194")]
+    pos, why = parse_card_cut(boxes, sym, "BZUSDT")
+    assert (pos.size, pos.margin, pos.avg) == (60.0, 212.2194, None) and why == ""
+    assert parse_card_cut(boxes, sym, "BZUSDT", [None, None, None]) == (None, "объём не подтверждён двумя чтениями ([60.0, None, None, None])")
+    assert parse_card_cut(boxes, sym, "BZUSDT", [None, 60.0])[0].size == 60.0
+    assert parse_card_cut(boxes, sym, "BZUSDT", [80.0, 80.0])[0].size == 80.0       # два новых чтения перевесили
+    assert parse_card_cut(boxes[:-1], sym, "BZUSDT", [60.0]) == (None, "маржа не прочитана")

@@ -1,6 +1,6 @@
 """Разбор распознанного текста панели позиции. Чистые функции, координаты вырезки 1:1.
 
-Раскладка (1720×720, панель (275,428)): строка вкладок y≈4, карточка: монета y≈53, бейдж стороны +13,
+Раскладка (эталон Twitch 1720×720, панель (275,428); кадр Kick приводится к тому же масштабу): строка вкладок y≈4, карточка: монета y≈53, бейдж стороны +13,
 подпись «Positions (BTC)» +30 и ряд значений [объём, маржа, ratio] под ней, «Average Position Price» +57
 и ряд [средняя, mark, liq] под ней.
 """
@@ -150,24 +150,38 @@ def vote(values) -> Optional[float]:
     return winners[0] if best >= 2 and len(winners) == 1 else None
 
 
-def parse_card(boxes, sym_box: Box, symbol: str, size_x4: Optional[float] = None, form_lev: Optional[int] = None,
-               size_votes: Optional[list] = None):
-    """(Pos без стороны/TP-SL | None, причина). Объём, средняя и маржа обязаны сходиться в стандартное плечо —
-    это главная защита от ошибок OCR («0.4000» → «04000»)."""
+def _size_row(boxes, sym_box: Box, symbol: str):
+    """(объём, маржа, причина) из ряда под «Positions (BTC)»; при ошибке объём и маржа — None."""
     if not _SYMBOL.match(symbol):
-        return None, f"монета не распознана: {symbol!r}"
+        return None, None, f"монета не распознана: {symbol!r}"
     base = symbol[:-4]
     cy = sym_box.y
     size_label = next((b for b in boxes if cy + 20 <= b.y <= cy + 40 and b.x < 60), None)
     if size_label is None:
-        return None, "нет подписи объёма"
+        return None, None, "нет подписи объёма"
     unit = re.sub(r"[^A-Z0-9]", "", norm(size_label.text).upper().split("(")[-1])
     if base not in unit and ("CONT" in unit or "USDT" in unit or "张" in size_label.text):
-        return None, f"объём не в монетах ({unit})"
+        return None, None, f"объём не в монетах ({unit})"
     row = _row_below(boxes, size_label)
-    # порог ниже общего: «0.4000» часто приходит с conf 0.84; от ошибок защищает сверка с плечом ниже
-    size = _num_in(row, 0, 60, 0.75)
-    margin = _num_in(row, 90, 200, 0.85)
+    # порог ниже общего: «0.4000» часто приходит с conf 0.84; от ошибок защищает сверка с плечом / голосование
+    return _num_in(row, 0, 60, 0.75), _num_in(row, 90, 200, 0.85), ""
+
+
+def _voted(size, size_votes):
+    """Объём, подтверждённый ≥2 чтениями (чтение панели + дополнительные вырезки), иначе (None, причина)."""
+    votes = [size] + list(size_votes)
+    size = vote(votes)
+    return (size, "") if size is not None else (None, f"объём не подтверждён двумя чтениями ({votes})")
+
+
+def parse_card(boxes, sym_box: Box, symbol: str, size_x4: Optional[float] = None, form_lev: Optional[int] = None,
+               size_votes: Optional[list] = None):
+    """(Pos без стороны/TP-SL | None, причина). Объём, средняя и маржа обязаны сходиться в стандартное плечо —
+    это главная защита от ошибок OCR («0.4000» → «04000»)."""
+    size, margin, why = _size_row(boxes, sym_box, symbol)
+    if why:
+        return None, why
+    cy = sym_box.y
     avg_label = next((b for b in boxes if cy + 45 <= b.y <= cy + 70 and b.x < 60 and "aver" in b.text.lower()), None)
     if avg_label is None:
         return None, "нет подписи средней цены"
@@ -176,10 +190,9 @@ def parse_card(boxes, sym_box: Box, symbol: str, size_x4: Optional[float] = None
     mark = _num_in(row2, 90, 200, 0.85)
     if size_votes is not None:
         # объём читается несколькими вырезками; принимаем, только если ≥2 чтения совпали
-        votes = [size] + list(size_votes)
-        size = vote(votes)
+        size, why = _voted(size, size_votes)
         if size is None:
-            return None, f"объём не подтверждён двумя чтениями ({votes})"
+            return None, why
     elif size_x4 is not None:
         if size is not None and abs(size - size_x4) > 1e-9:
             return None, f"объём прочитан по-разному ({size} и {size_x4})"
@@ -202,6 +215,23 @@ def parse_card(boxes, sym_box: Box, symbol: str, size_x4: Optional[float] = None
     if pos.leverage is None:
         return None, f"объём/цена/маржа не сходятся ({size} × {avg} / {margin})"
     return pos, ""
+
+
+def parse_card_cut(boxes, sym_box: Box, symbol: str, size_votes: Optional[list] = None):
+    """Карточка, обрезанная снизу: только объём и маржа → (Pos без стороны, средней и TP/SL | None, причина).
+    Без size_votes — быстрое чтение одной вырезкой (для сверки с уже известной позицией)."""
+    size, margin, why = _size_row(boxes, sym_box, symbol)
+    if why:
+        return None, why
+    if size_votes is not None:
+        size, why = _voted(size, size_votes)
+        if size is None:
+            return None, why
+    if size is None or size <= 0:
+        return None, "объём не прочитан"
+    if margin is None:
+        return None, "маржа не прочитана"
+    return Pos(symbol=symbol, side="", size=size, margin=margin), ""
 
 
 def parse_balance(boxes) -> Optional[float]:

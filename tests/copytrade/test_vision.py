@@ -116,3 +116,53 @@ def test_unchanged_position_skips_extra_size_reads(reader):
     again = reader.read(f, known=known)
     assert again.ok and reader.last_votes == "не нужны: позиция не менялась"
     assert {(p.side, p.size) for p in again.positions} == {("long", 0.2), ("short", 0.2)}
+
+
+# ---------- Kick (с 30.11.2026): сцена 16:9, панель крупнее, вторая карточка уходит под меню приложения ----------
+
+def test_layout_by_frame_shape():
+    import numpy as np
+    from copytrade.vision import KICK, TWITCH, layout_for
+    assert layout_for(np.zeros((720, 1720, 3), np.uint8)) is TWITCH
+    assert layout_for(np.zeros((1080, 1920, 3), np.uint8)) is KICK
+    assert layout_for(np.zeros((720, 1280, 3), np.uint8)) is KICK          # Kick отдал 720p
+
+
+def test_kick_frame_reads_full_and_cut_card(reader):
+    """30.11, Kick: BTC LONG 0.2 видна целиком; BZUSDT LONG 60 обрезана снизу — средней и TP/SL не видно."""
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_btc_long02_bz_cut.jpg")), with_balance=True)
+    assert r.ok, r.reason
+    assert r.n_tab == 2 and r.balance == 1485.5447
+    btc, bz = r.positions
+    assert (btc.symbol, btc.side, btc.size, btc.avg, btc.margin, btc.mark, btc.leverage) == \
+        ("BTCUSDT", "long", 0.2, 58027.5, 241.4261, 58710.6, 50)
+    assert btc.tpsl_known and (btc.tp, btc.sl) == (66666.0, 57100.0)
+    assert (bz.symbol, bz.side, bz.size, bz.margin) == ("BZUSDT", "long", 60.0, 212.2194)
+    assert bz.avg is None and bz.leverage is None and not bz.tpsl_known
+    assert reader.last_votes == [60.0]                   # объём обрезанной карточки подтверждён вторым чтением
+
+
+def test_kick_cut_card_takes_avg_and_leverage_from_known(reader):
+    f = cv2.imread(os.path.join(FX, "kick_btc_long02_bz_cut_b.jpg"))
+    from copytrade.model import Pos
+    known = {("BZUSDT", "long"): Pos("BZUSDT", "long", 60.0, 91.48, 212.2194, lev=30)}
+    r = reader.read(f, known=known)
+    assert r.ok, r.reason
+    bz = r.positions[1]
+    assert (bz.size, bz.avg, bz.leverage, bz.tpsl_known) == (60.0, 91.48, 30, False)
+    assert reader.last_votes == "не нужны: позиция не менялась"
+    known = {("BZUSDT", "long"): Pos("BZUSDT", "long", 40.0, 91.48, 150.0, lev=30)}    # объём был другой
+    bz = reader.read(f, known=known).positions[1]
+    assert (bz.size, bz.avg, bz.leverage) == (60.0, None, 30)       # средняя от старого объёма не подходит
+
+
+def test_kick_change_detector():
+    a = cv2.imread(os.path.join(FX, "kick_btc_long02_bz_cut.jpg"))
+    b = cv2.imread(os.path.join(FX, "kick_btc_long02_bz_cut_b.jpg"))
+    d = ChangeDetector()
+    d.remember(a)
+    assert not d.changed(b)                      # через 8 минут: другие PnL, mark, ratio и баланс
+    c = a.copy()
+    c[614:625, 370:376] = a[614:625, 365:371]    # 0.2000 → 0.2200
+    assert d.changed(c)
+    assert d.changed(cv2.imread(os.path.join(FX, "hedge_long02_short02.jpg")))     # сменилась площадка

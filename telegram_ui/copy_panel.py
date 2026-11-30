@@ -65,7 +65,7 @@ def status_text() -> str:
     if st.get("mode") != s["mode"]:
         lines.append(f"(копировщик ещё в режиме {st.get('mode')}, переключается…)")
     eye = "панель видна" if st.get("seen_ok") else f"панель не видна: {st.get('reason') or '—'}"
-    lines.append(f"Стрим: {'в эфире' if st.get('online') else 'офлайн'} · {eye}")
+    lines.append(f"Стрим: {'в эфире' + _where(st) if st.get('online') else 'офлайн'} · {eye}")
     lines.append("")
     his = st.get("his_positions") or []
     for p in his:
@@ -123,6 +123,11 @@ def _mine(p: dict, px) -> str:
     return ", ".join(parts)
 
 
+def _where(st: dict) -> str:
+    """« (Kick)» — где копировщик сейчас смотрит стрим."""
+    return {"kick": " (Kick)", "twitch": " (Twitch)"}.get(st.get("platform") or "", "")
+
+
 def status_brief(now: float = None) -> str:
     """/copy_status: живо ли всё (кадр, чтение панели, балансы) и позиции Раста с твоими рядом. HTML."""
     now = now or time.time()
@@ -142,7 +147,7 @@ def status_brief(now: float = None) -> str:
     if st.get("mode") != s["mode"]:
         lines.append(f"(копировщик ещё в режиме {_e(st.get('mode'))}, переключается…)")
     eye = "панель видна ✅" if st.get("seen_ok") else f"⚠️ панель не видна: {_e(st.get('reason') or '—')}"
-    lines += [f"Стрим: {'🟢 в эфире' if st.get('online') else '⚫️ офлайн'} · {eye}",
+    lines += [f"Стрим: {'🟢 в эфире' + _where(st) if st.get('online') else '⚫️ офлайн'} · {eye}",
               f"Последний кадр: {_when(st.get('last_frame'), now)}",
               f"Последнее чтение панели: {_when(st.get('last_ocr'), now)}"]
     if not st.get("seen_ok") and st.get("last_ok"):

@@ -19,11 +19,12 @@ from copytrade.copier import Copier, desc, fmt, his_pnl
 from copytrade.exchange import CcxtAdapter, PaperAdapter
 from copytrade.model import Msg
 from copytrade.tracker import Tracker, _key
-from copytrade.twitch import TwitchSource
+from copytrade.stream import StreamSource
 from copytrade.vision import ChangeDetector, PanelReader
 
 log = logging.getLogger("copier")
 CHANNEL = os.environ.get("COPY_CHANNEL", "rastpentagon")
+PLATFORMS = [p.strip() for p in os.environ.get("COPY_PLATFORMS", "kick,twitch").split(",") if p.strip()]   # порядок проверки
 HEARTBEAT_OK, HEARTBEAT_BLIND, BALANCE_EVERY = 60, 20, 300
 HIS_BALANCE_MAX_AGE = 15 * 60
 ALERT_AFTER = 180
@@ -78,7 +79,7 @@ class App:
         self.reader = reader or PanelReader()
         self.detector = ChangeDetector()
         self.tracker = Tracker(confirm_n=2)
-        self.source = source or TwitchSource(CHANNEL)
+        self.source = source or StreamSource(CHANNEL, PLATFORMS)
         self.tg = notifier or Notifier()
         self.mode = None
         self.adapter = None
@@ -480,6 +481,7 @@ class App:
             k = self.our_equity / self.his_balance * float(self.settings["mult"])
         shared.write_status({
             "mode": self.mode, "mult": self.settings["mult"], "k": k, "online": self.source.online,
+            "platform": getattr(self.source, "platform", ""),
             "auto": bool(self.settings.get("auto")),
             "seen_ok": bool(lr and lr.ok), "reason": lr.reason if lr else "", "blind_for": t.blind_for(),
             "his_positions": his, "his_balance": self.his_balance, "our_positions": ours, "own_positions": own,

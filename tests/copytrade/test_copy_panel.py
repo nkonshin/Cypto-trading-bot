@@ -225,6 +225,8 @@ def test_status_brief_shows_health_and_position():
     assert "📊 <b>Копирование Раста</b> · 22:24 Пермь" in t
     assert "Режим: <b>ЖИВЫЕ ДЕНЬГИ BingX</b> · авто выкл — всё через кнопки" in t
     assert "Стрим: 🟢 в эфире · панель видна ✅" in t
+    full_status(now, platform="kick")
+    assert "Стрим: 🟢 в эфире (Kick) · панель видна ✅" in status_brief(now)
     assert "Последний кадр: 22:24:27 (3 с назад)" in t
     assert "Последнее чтение панели: 22:24:22 (8 с назад)" in t
     assert "Баланс Раста: 1 214.37 USDT, прочитан 22:20 (4 мин назад)" in t
