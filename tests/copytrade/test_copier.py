@@ -582,3 +582,34 @@ def test_own_sl_for_copy_then_only_tightens():
     (m,) = run(c.set_sl(key, 61000.0))                             # выше цены 60 170 — сработал бы сразу
     assert "сработал бы сразу" in m.text and ad.stops[BTC]["sl"] == 59900.0
     assert "ставить SL не на что" in run(c.set_sl(("BTCUSDT", "short"), 61000.0))[0].text
+
+
+def test_open_without_his_stops_warns_and_watchdog_alerts_once():
+    """30.11: шорт открыт, строка TP/SL Раста не прочиталась — копия осталась без стопа молча."""
+    ad, c = make()
+    key = ("BTCUSDT", "short")
+    msgs = run(c.on_event(Event("open", "BTCUSDT", None, P(size=0.2, margin=245.5788)), 0.133))
+    assert "открыл SHORT" in msgs[0].text
+    assert "копия пока БЕЗ СТОПА: строку TP/SL Раста ещё не прочитал" in msgs[1].text and "/copy_sl" in msgs[1].text
+    t0 = time.time()
+    rast = rk(P(size=0.2))
+    assert c.naked_alerts(rast, t0) == []                        # отсчёт пошёл
+    assert c.naked_alerts(rast, t0 + 60) == []
+    (m,) = c.naked_alerts(rast, t0 + 130)
+    assert "🚨 SHORT BTCUSDT: твоя копия 0.0266 БЕЗ СТОПА уже 2 мин" in m.text and "/copy_sl" in m.text
+    assert c.naked_alerts(rast, t0 + 600) == []                  # один раз, не спамит
+    # стоп прочитался и выставлен — сторож сброшен; пропадут снова — предупредит снова
+    run(c.on_event(Event("tpsl", "BTCUSDT", P(size=0.2), P(size=0.2, sl=60600.0, known=True)), 0.133))
+    assert c.syms[key].stop_ids and c.naked_alerts(rast, t0 + 700) == []
+    c.syms[key].stop_ids = []
+    assert c.naked_alerts(rast, t0 + 800) == []
+    (m,) = c.naked_alerts(rk(P(size=0.2, known=True)), t0 + 1000)
+    assert "у Раста по этой позиции стопов нет" in m.text
+
+
+def test_open_with_his_stops_has_no_warning():
+    ad, c = make()
+    msgs = run(c.on_event(Event("open", "BTCUSDT", None, P(size=0.2, sl=60600.0, known=True)), 0.133))
+    assert not any("БЕЗ СТОПА" in m.text for m in msgs)
+    assert ad.stops[BTC]["sl"] == 60600.0
+    assert c.naked_alerts(rk(P(size=0.2)), time.time() + 1000) == []

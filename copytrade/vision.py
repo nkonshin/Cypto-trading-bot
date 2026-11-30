@@ -194,14 +194,33 @@ class PanelReader:
         if pos is None:
             return None, why
         tp = sl = None
-        known = False
         dx, dy, tw, th = self.layout.tpsl
-        tb = self.ocr_boxes(frame, (cx + dx, cy + sym_box.y + dy, tw, th), TPSL_SCALE)
-        parsed = parse_tpsl(" ".join(b.text for b in sorted(tb, key=lambda b: b.x)), pos.mark)
-        if parsed and all(b.conf >= 0.75 for b in tb) and valid_tpsl(side, pos.mark, *parsed):
+        parsed = self._read_tpsl(frame, (cx + dx, cy + sym_box.y + dy, tw, th), side, pos.mark)
+        known = parsed is not None
+        if known:
             tp, sl = parsed
-            known = True
         return Pos(pos.symbol, side, pos.size, pos.avg, pos.margin, pos.mark, tp, sl, known, pos.lev), ""
+
+    def _read_tpsl(self, frame, rect, side, mark):
+        """(tp, sl) | None. Уверенное чтение (conf ≥ 0.75) принимается сразу. Иначе строка перечитывается в двух
+        других масштабах и принимается значение, совпавшее в двух чтениях: на Kick у верно прочитанной строки
+        «--/60,600.0($189.62)» уверенность 0.71–0.81, и стоп Раста по шорту 30.11 не прочитался ни разу."""
+        reads = []
+        for sc in (TPSL_SCALE, 3, 5):
+            tb = self.ocr_boxes(frame, rect, sc)
+            parsed = parse_tpsl(" ".join(b.text for b in sorted(tb, key=lambda b: b.x)), mark)
+            if parsed is not None and not valid_tpsl(side, mark, *parsed):
+                parsed = None
+            if sc == TPSL_SCALE and parsed is not None and all(b.conf >= 0.75 for b in tb):
+                self.last_tpsl = [parsed]
+                return parsed
+            reads.append(parsed)
+            agreed = [r for r in reads if r is not None and reads.count(r) >= 2]
+            if agreed:
+                self.last_tpsl = reads
+                return agreed[0]
+        self.last_tpsl = reads
+        return None
 
     def _read_cut_card(self, frame, cx, cy, boxes, sym_box, symbol, known=None):
         """Карточка, обрезанная снизу (Kick: последняя позиция уходит под нижнее меню приложения). Видны монета,

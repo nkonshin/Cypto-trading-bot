@@ -125,6 +125,17 @@ def key_str(key: tuple) -> str:
     return f"{key[0]}:{key[1]}"
 
 
+NO_STOP_YET = ("⚠️ {} — копия пока БЕЗ СТОПА: {why}. Поставлю, как только прочитаю его стоп; если нужно "
+               "сразу — /copy_sl <цена>.")
+NAKED_AFTER = 120      # с; копия без стоп-ордеров дольше — громкое предупреждение (один раз, пока стопов нет)
+
+
+def no_stop_reason(p: Optional[Pos]) -> str:
+    if p is not None and p.tpsl_known and not (p.tp or p.sl):
+        return "у Раста по этой позиции стопов нет"
+    return "строку TP/SL Раста ещё не прочитал"
+
+
 class Copier:
     def __init__(self, adapter, default_leverage: int = 10, margin_frac: float = 0.95, max_leverage: int = 125,
                  auto_symbols=("BTCUSDT",)):
@@ -135,6 +146,7 @@ class Copier:
         self.auto_symbols = set(auto_symbols)
         self.syms: dict = {}           # (symbol, side) -> SymState (только наши копии)
         self.offers: dict = {}         # id -> Offer
+        self._naked: dict = {}         # (symbol, side) -> с какого момента копия без стоп-ордеров; None — уже предупредил
 
     def _tag(self) -> str:
         return {"paper": "[тест] ", "demo": "[демо] "}.get(self.ex.name, "")
@@ -145,6 +157,25 @@ class Copier:
     def managed(self, key: tuple) -> bool:
         st = self.syms.get(key)
         return st is not None and not st.detached
+
+    def naked_alerts(self, rast: dict, now: float, after: float = NAKED_AFTER) -> list:
+        """Копии без стоп-ордеров дольше after секунд → по одному громкому предупреждению на копию. Снова
+        предупредит, только если стопы появятся и опять пропадут."""
+        msgs = []
+        for key, st in self.syms.items():
+            if st.detached or st.expected <= 0 or st.stop_ids:
+                self._naked.pop(key, None)
+                continue
+            since = self._naked.setdefault(key, now)
+            if since is None or now - since < after:
+                continue
+            self._naked[key] = None
+            msgs.append(self._m(f"🚨 {kname(key)}: твоя копия {fmt(st.expected)} БЕЗ СТОПА уже "
+                                f"{max(1, int(now - since) // 60)} мин — {no_stop_reason(rast.get(key))}. "
+                                f"Поставь стоп сам: /copy_sl <цена>."))
+        for key in [k for k in self._naked if k not in self.syms]:
+            del self._naked[key]
+        return msgs
 
     # ---------- сохранение ----------
     def dump(self) -> dict:
@@ -369,6 +400,8 @@ class Copier:
                 stops = [self._m(stops[0].text[len(self._tag()):] + ". Если по ней стояли твои TP/SL — сними их, "
                                                                      "чтобы не было двойных.")]
             msgs += stops
+        else:
+            msgs.append(self._m(NO_STOP_YET.format(kname(key), why=no_stop_reason(his))))
         return msgs
 
     async def _close_own(self, raw: str, side: str):
@@ -560,6 +593,8 @@ class Copier:
                         f"(k={k:.3f}, {lev}x), маржа ~${margin}{note}")]
         if p.tpsl_known and (p.tp or p.sl):
             msgs += await self._tpsl(p)
+        else:
+            msgs.append(self._m(NO_STOP_YET.format(kname((p.symbol, p.side)), why=no_stop_reason(p))))
         return msgs
 
     async def _close(self, key: tuple, manual: bool = False) -> list:

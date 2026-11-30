@@ -451,6 +451,8 @@ class App:
                 log.warning("balance: %r", e)
             await self.refresh_prices()
             await self.refresh_exchange()
+            if self.copier:
+                await self._send(self.copier.naked_alerts(self.rast_now(), time.time()))
             for _ in range(20):
                 if any(p.symbol not in self.prices for p in (self.tracker.confirmed or {}).values()):
                     await self.refresh_prices()          # новая монета у Раста — цена для PnL сразу, не через минуту

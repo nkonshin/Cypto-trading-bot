@@ -166,3 +166,16 @@ def test_kick_change_detector():
     c[614:625, 370:376] = a[614:625, 365:371]    # 0.2000 → 0.2200
     assert d.changed(c)
     assert d.changed(cv2.imread(os.path.join(FX, "hedge_long02_short02.jpg")))     # сменилась площадка
+
+
+@pytest.mark.parametrize("name", ["kick_short02_sl60600_bz_cut", "kick_short02_sl60600_up"])
+def test_kick_low_confidence_tpsl_row_read_by_votes(reader, name):
+    """30.11: SHORT BTC 0.2, у Раста только SL 60 600. Строка «--/60,600.0($189.62)» читалась верно, но с
+    уверенностью 0.71 < 0.75 — стоп считался непрочитанным, и копия осталась без стопа."""
+    from copytrade.model import Pos
+    known = {("BZUSDT", "long"): Pos("BZUSDT", "long", 60.0, 91.68, 212.2194, lev=25)}
+    r = reader.read(cv2.imread(os.path.join(FX, name + ".jpg")), known=known)
+    assert r.ok, r.reason
+    btc = r.positions[0]
+    assert (btc.symbol, btc.side, btc.size, btc.avg) == ("BTCUSDT", "short", 0.2, 59651.9)
+    assert btc.tpsl_known and (btc.tp, btc.sl) == (None, 60600.0)
