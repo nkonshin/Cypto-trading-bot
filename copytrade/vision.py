@@ -287,6 +287,11 @@ class PanelReader:
                 return Reading(False, (), n, balance, f"карточка позиции №{i + 1} не найдена", now)
             read_card = self._read_cut_card if cut else self._read_card
             p, why = read_card(frame, px0, top, cb, cs[0][0], cs[0][1], known)
+            if p is None and not cut and L.cut_last:
+                # Kick: нижняя карточка в момент прокрутки панели читается не целиком («нет подписи средней
+                # цены») — берём из неё то, что видно, как из обрезанной, а не слепнем по всем позициям сразу
+                p, why_cut = self._read_cut_card(frame, px0, top, cb, cs[0][0], cs[0][1], known)
+                why = why if p is None else ""
             if p is None:
                 return Reading(False, (), n, balance, f"позиция №{i + 1}: {why}", now)
             positions.append(p)

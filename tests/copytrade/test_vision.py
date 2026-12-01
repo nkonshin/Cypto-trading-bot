@@ -179,3 +179,22 @@ def test_kick_low_confidence_tpsl_row_read_by_votes(reader, name):
     btc = r.positions[0]
     assert (btc.symbol, btc.side, btc.size, btc.avg) == ("BTCUSDT", "short", 0.2, 59651.9)
     assert btc.tpsl_known and (btc.tp, btc.sl) == (None, 60600.0)
+
+
+def test_kick_second_card_falls_back_to_cut_read(reader, monkeypatch):
+    """30.11 на сервере: при прокрутке панели вторая карточка давала «нет подписи средней цены», и бот слеп по
+    всем позициям, включая BTC с открытой копией."""
+    from copytrade.model import Pos
+    full = reader._read_card
+
+    def flaky(frame, cx, cy, boxes, sym_box, symbol, known=None):
+        if symbol == "BZUSDT":
+            return None, "нет подписи средней цены"
+        return full(frame, cx, cy, boxes, sym_box, symbol, known)
+    monkeypatch.setattr(reader, "_read_card", flaky)
+    known = {("BZUSDT", "long"): Pos("BZUSDT", "long", 60.0, 91.68, 212.2194, lev=25)}
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_short02_sl60600_up.jpg")), known=known)
+    assert r.ok, r.reason
+    btc, bz = r.positions
+    assert (btc.side, btc.size, btc.sl) == ("short", 0.2, 60600.0)
+    assert (bz.symbol, bz.size, bz.avg, bz.leverage, bz.tpsl_known) == ("BZUSDT", 60.0, 91.68, 25, False)
