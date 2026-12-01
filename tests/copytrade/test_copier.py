@@ -613,3 +613,14 @@ def test_open_with_his_stops_has_no_warning():
     assert not any("БЕЗ СТОПА" in m.text for m in msgs)
     assert ad.stops[BTC]["sl"] == 60600.0
     assert c.naked_alerts(rk(P(size=0.2)), time.time() + 1000) == []
+
+
+def test_auto_all_coins_opens_other_coin():
+    ad, c = make()
+    eth = P(side="long", size=2.0, sym="ETHUSDT", avg=3000.0, margin=120.0)
+    msgs = run(c.on_event(Event("open", "ETHUSDT", None, eth), 0.2))
+    assert ETH not in ad.positions and msgs[0].buttons                 # по умолчанию — кнопкой
+    c.auto_symbols = {"*"}
+    run(c.on_event(Event("close", "ETHUSDT", eth, None), 0.2))
+    msgs = run(c.on_event(Event("open", "ETHUSDT", None, eth), 0.2))
+    assert ad.positions[ETH] == ("long", 0.4) and not msgs[0].buttons

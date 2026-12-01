@@ -10,7 +10,7 @@
     сам не входит — только кнопкой.
 - Режим подтверждений (auto=False, по умолчанию): на каждое действие Раста — сообщение «Делаем / Не делаем».
   «Делаем» приводит копию к его ТЕКУЩЕЙ позиции (а не к той, что была в момент сообщения).
-- Автомат (auto=True): монеты из auto_symbols и уже подтверждённые копии ведутся сразу; новые монеты — кнопкой.
+- Автомат (auto=True): монеты из auto_symbols («*» — все) и уже подтверждённые копии ведутся сразу; новые монеты — кнопкой.
 - Позиция Раста без копии (отказался или пропустил): каждое его действие по ней приходит с кнопкой «Войти»,
   и войти можно из /copy в любой момент. Посреди позиции бот сам не входит даже в автомате.
 - В сообщениях о его открытой позиции — его текущий PnL по живой цене BingX (как в его панели: $ и % от маржи).
@@ -153,6 +153,10 @@ class Copier:
 
     def _m(self, text: str, buttons=()) -> Msg:
         return Msg(self._tag() + text, tuple(buttons))
+
+    def is_auto(self, symbol: str) -> bool:
+        """Монета копируется автоматом сама: из списка auto_symbols или все («*»)."""
+        return "*" in self.auto_symbols or symbol in self.auto_symbols
 
     def managed(self, key: tuple) -> bool:
         st = self.syms.get(key)
@@ -457,14 +461,14 @@ class Copier:
         if ev.kind == "increase" and self.managed(key) and st.no_add:     # доливки выключены — просто сообщаю
             self._drop_offers(key)
             return await self._sync(key, b, k)
-        if auto and (s in self.auto_symbols or self.managed(key)):
+        if auto and (self.is_auto(s) or self.managed(key)):
             self._drop_offers(key)
             if ev.kind == "tpsl":
                 return await self._tpsl(b)
             return await self._sync(key, b, k)
         # подтверждение
         if ev.kind == "open":
-            note = "" if s in self.auto_symbols else "\nЭто не BTC — только по подтверждению."
+            note = "" if self.is_auto(s) else "\nЭто не BTC — только по подтверждению."
             return [self._offer("sync", key, f"Раст открыл {desc(b)}.{note}\nКопируем? {self._estimate(b, k)}.")]
         if ev.kind == "close":
             return [self._offer("close", key, f"Раст закрыл {kname(key)}.{await self._result_text(a)} "

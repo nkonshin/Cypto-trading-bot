@@ -357,3 +357,22 @@ def test_copy_sl_command():
     run(p.cmd_sl(u, ctx))
     u.message.reply_text.assert_not_called()
     assert len(shared.load_settings()["commands"]) == 1
+
+
+def test_auto_all_coins_toggle():
+    """01.12: «веди всё, я спать» — кнопка, чтобы автомат сам копировал не только BTC."""
+    from telegram_ui.copy_panel import keyboard, status_text
+    shared.save_settings(auto=True)
+    btn = [b for row in keyboard().inline_keyboard for b in row if b.callback_data == "copy:autoall"]
+    assert btn[0].text == "₿ Сам: только BTC (включить все монеты)"
+    assert "Автомат: BTCUSDT сам, остальное — с подтверждением" in status_text()
+    p = panel()
+    run(p.on_callback(*cb_update(ADMIN, "copy:autoall")))
+    assert shared.load_settings()["auto_symbols"] == ["*"]
+    assert "Автомат: все монеты сам\n" in status_text()
+    assert [b.text for row in keyboard().inline_keyboard for b in row if b.callback_data == "copy:autoall"] == \
+        ["🌐 Сам: все монеты (вернуть только BTC)"]
+    run(p.on_callback(*cb_update(ADMIN, "copy:autoall")))
+    assert shared.load_settings()["auto_symbols"] == ["BTCUSDT"]
+    run(p.on_callback(*cb_update(FATHER, "copy:autoall")))           # не админ — ничего не меняет
+    assert shared.load_settings()["auto_symbols"] == ["BTCUSDT"]

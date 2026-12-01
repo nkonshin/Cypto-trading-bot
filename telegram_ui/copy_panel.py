@@ -56,7 +56,8 @@ def status_text() -> str:
     pz = pause_text(s.get("paused_until"))
     lines = ["📡 Копирование сделок Раста",
              f"Режим: {MODE_NAMES.get(s['mode'], s['mode'])}" + (f" · ⏸ {pz}" if pz else ""),
-             ("Автомат: " + ", ".join(s["auto_symbols"]) + " сам, остальное — с подтверждением" if s.get("auto")
+             ("Автомат: " + shared.auto_label(s["auto_symbols"]) + " сам"
+              + ("" if "*" in s["auto_symbols"] else ", остальное — с подтверждением") if s.get("auto")
               else "Подтверждение: каждое действие Раста приходит с кнопками «Делаем / Не делаем»"),
              f"Объём = его объём × (твой баланс / его баланс) × {s['mult']}"]
     if not st or age is None or age > 30:
@@ -133,7 +134,7 @@ def status_brief(now: float = None) -> str:
     now = now or time.time()
     s, st = shared.load_settings(), shared.read_status()
     pz = pause_text(s.get("paused_until"))
-    auto = ("авто ВКЛ (" + ", ".join(s["auto_symbols"]) + " сам)" if s.get("auto")
+    auto = ("авто ВКЛ (" + shared.auto_label(s["auto_symbols"]) + " сам)" if s.get("auto")
             else "авто выкл — всё через кнопки")
     lines = [f"📊 <b>Копирование Раста</b> · {shared.perm_time(now)} Пермь", "",
              f"Режим: <b>{_e(MODE_NAMES.get(s['mode'], s['mode']))}</b> · {auto}"]
@@ -262,6 +263,8 @@ def keyboard() -> InlineKeyboardMarkup:
         pause_row,
         [InlineKeyboardButton("🤖 Авто: ВКЛ (выключить)" if s.get("auto") else "🤖 Авто: выкл (включить)",
                               callback_data="copy:auto")],
+        [InlineKeyboardButton("🌐 Сам: все монеты (вернуть только BTC)" if "*" in s["auto_symbols"]
+                              else "₿ Сам: только BTC (включить все монеты)", callback_data="copy:autoall")],
         [InlineKeyboardButton("× −0.1", callback_data="copy:mult:-"),
          InlineKeyboardButton(f"множитель {s['mult']}", callback_data="copy:refresh"),
          InlineKeyboardButton("× +0.1", callback_data="copy:mult:+")],
@@ -441,6 +444,11 @@ class CopyPanel:
             shared.save_settings(auto=v)
             note = ("🤖 Автомат включён: BTC копируется сам" if v
                     else "Автомат выключен: каждое действие — с кнопками «Делаем / Не делаем»")
+        elif action == "autoall":
+            all_on = "*" not in shared.load_settings()["auto_symbols"]
+            shared.save_settings(auto_symbols=["*"] if all_on else ["BTCUSDT"])
+            note = ("🌐 Автомат копирует сам все монеты Раста, которые есть на BingX" if all_on
+                    else "Автомат копирует сам только BTC, остальные монеты — с кнопками")
         elif action == "mult":
             m = shared.load_settings()["mult"] + (0.1 if parts[2] == "+" else -0.1)
             m = round(min(3.0, max(0.1, m)), 3)

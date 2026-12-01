@@ -13,7 +13,7 @@ DEFAULTS = {
     "mode": "notify",          # off | notify | demo | live
     "auto": False,             # False — каждое действие с кнопками «Делаем/Не делаем»; True — BTC сам
     "mult": 1.0,               # объём = его объём × (наш баланс / его баланс) × mult
-    "auto_symbols": ["BTCUSDT"],   # копируются сами; остальные монеты — через кнопку
+    "auto_symbols": ["BTCUSDT"],   # копируются сами; остальные монеты — через кнопку; ["*"] — все монеты
     "paused_until": 0,         # 0 — не на паузе, -1 — бессрочно, иначе unix-время окончания
     "default_leverage": 10,    # если его плечо не прочиталось
     "max_leverage": 50,        # потолок плеча у нас
@@ -75,6 +75,11 @@ def write_status(status: dict) -> None:
 
 def read_status() -> dict:
     return _read("status.json")
+
+
+def auto_label(symbols) -> str:
+    """«BTCUSDT» / «все монеты» — что автомат копирует сам."""
+    return "все монеты" if "*" in (symbols or []) else ", ".join(symbols or [])
 
 
 def perm_time(ts: float, fmt: str = "%H:%M") -> str:
