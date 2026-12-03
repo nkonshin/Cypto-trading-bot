@@ -28,6 +28,7 @@ PLATFORMS = [p.strip() for p in os.environ.get("COPY_PLATFORMS", "kick,twitch").
 HEARTBEAT_OK, HEARTBEAT_BLIND, BALANCE_EVERY = 60, 20, 300
 HIS_BALANCE_MAX_AGE = 15 * 60
 ALERT_AFTER = 180
+BLIND_REMIND = 30 * 60        # панель не видна, а стрим идёт — напоминать каждые 30 мин (02.12 бот молча слеп двое суток)
 PAUSE_REMIND_EVERY = 3 * 3600
 MODE_NAMES = {"off": "выключено (только смотрю)", "notify": "уведомления без сделок",
               "demo": "демо-счёт BingX", "live": "ЖИВЫЕ ДЕНЬГИ BingX"}
@@ -45,6 +46,16 @@ def keyboard_rows(buttons) -> list:
     """Две кнопки — в ряд; три и больше — каждая на своей строке (длинные надписи не обрезаются)."""
     btns = [{"text": t, "callback_data": d} for t, d in buttons]
     return [btns] if len(btns) <= 2 else [[b] for b in btns]
+
+
+def dur(seconds: float) -> str:
+    """«47 мин», «2 ч 05 мин», «1 д 3 ч»."""
+    m = int(seconds) // 60
+    if m < 60:
+        return f"{m} мин"
+    if m < 24 * 60:
+        return f"{m // 60} ч {m % 60:02d} мин"
+    return f"{m // 1440} д {m % 1440 // 60} ч"
 
 
 class Notifier:
@@ -93,6 +104,7 @@ class App:
         self.exch_pos: dict = {}           # (монета, сторона) -> позиция на бирже: вход, PnL (для статуса)
         self.latest, self.latest_t = None, 0.0     # последний кадр со стрима (для «📸 Кадр»)
         self.blind_alerted = False
+        self.blind_alert_at = 0.0
         self.offline_alerted = False
         # команды, лежавшие до запуска, не выполняем повторно (например «закрыть копии» перед рестартом)
         self.done_commands = {c.get("id") for c in self.settings.get("commands") or []}
@@ -386,14 +398,19 @@ class App:
                     await self.tg.send("Стрим снова в эфире.")
                 blind = self.tracker.blind_for(now)
                 reason = self.tracker.last_reading.reason if self.tracker.last_reading else "ещё не читал"
-                if blind > ALERT_AFTER and now - self.started > ALERT_AFTER and not self.blind_alerted:
-                    self.blind_alerted = True
+                due = not self.blind_alerted or now - self.blind_alert_at >= BLIND_REMIND
+                if blind > ALERT_AFTER and now - self.started > ALERT_AFTER and due:
                     copies = bool(self.copier and self.copier.syms)
                     tail = ("твои копии стоят под скопированными стопами." if copies else "копий у тебя нет.")
-                    await self.tg.send(f"Не вижу панель позиции Раста больше 3 мин ({reason}). "
-                                       f"Ничего не делаю, {tail}")
+                    if self.blind_alerted:
+                        await self.tg.send(f"⚠️ Всё ещё не вижу панель позиции Раста — уже {dur(blind)} ({reason}). "
+                                           f"Копирование стоит, {tail} Глянуть, что на стриме: /copy_shot")
+                    else:
+                        await self.tg.send(f"Не вижу панель позиции Раста больше 3 мин ({reason}). "
+                                           f"Ничего не делаю, {tail}")
+                    self.blind_alerted, self.blind_alert_at = True, now
                 elif blind < 30 and self.blind_alerted:
-                    self.blind_alerted = False
+                    self.blind_alerted, self.blind_alert_at = False, 0.0
                     await self.tg.send("Снова вижу панель позиции.")
             elif now - self.started > ALERT_AFTER and not self.offline_alerted:
                 self.offline_alerted = True

@@ -57,9 +57,21 @@ def parse_price(token: str, mark: Optional[float] = None) -> Optional[float]:
 def parse_tpsl(text: str, mark: Optional[float] = None):
     """«54,321.0($1,050.14)/59,750.0($35.66)» → (54321.0, 59750.0); «--/--» → (None, None); мусор → None."""
     t = norm(text).replace(" ", "")
-    tokens = [m.group(1) or "--" for m in _TPSL_TOKEN.finditer(t)]
+    found = list(_TPSL_TOKEN.finditer(t))
+    tokens = [m.group(1) or "--" for m in found]
+    if len(tokens) == 1 and tokens[0] != "--" and t.count("/") == 1:
+        # короткое «--» OCR иногда теряет: «/60,600.0($189.62)» — TP нет; «54,321.0($929.24)/» — SL нет
+        before, after = t.split("/")
+        if re.fullmatch(r"[-—–]*", before) and found[0].start() > t.index("/"):
+            tokens = ["--", tokens[0]]
+        elif re.fullmatch(r"[-—–]*[>)）]*", after) and found[0].start() < t.index("/"):
+            tokens = [tokens[0], "--"]
     if len(tokens) != 2:
         return None
+    return _prices(tokens, mark)
+
+
+def _prices(tokens, mark):
     out = []
     for tok in tokens:
         if tok == "--":
@@ -70,6 +82,58 @@ def parse_tpsl(text: str, mark: Optional[float] = None):
             return None
         out.append(v)
     return tuple(out)
+
+
+_PRICE_AMOUNT = re.compile(r"(\d[\d.,]*)\(([$S5s]?)([\d.,]*\d)")
+
+
+def tpsl_verdicts(text: str, mark: Optional[float], avg: Optional[float], size: Optional[float]) -> dict:
+    """Сверка каждой цены TP/SL с её суммой в скобках: сумма = |цена − средняя| × объём (BitBase пишет ровно её:
+    «60,600.0($189.62)» при SHORT 0.2 по 59 651.9). → {цена: "ok" | "bad" | "unknown"}.
+    OCR читает «$» как «5»/«S» и путает разделители, поэтому кандидатов несколько; у суммы всегда 2 знака."""
+    out = {}
+    for price_tok, prefix, amt_tok in _PRICE_AMOUNT.findall(norm(text).replace(" ", "")):
+        v = parse_price(price_tok, mark)
+        if v is None:
+            continue
+        if not (avg and size):
+            out.setdefault(v, "unknown")
+            continue
+        expected = abs(v - avg) * size
+        cands = []
+        for tok in {amt_tok, (prefix + amt_tok) if prefix.isdigit() else amt_tok}:
+            strict = parse_number(tok)
+            if strict is not None:
+                cands.append(strict)
+            digits = re.sub(r"\D", "", tok)
+            if digits:
+                cands.append(int(digits) / 100)
+        if not cands:
+            out.setdefault(v, "unknown")
+        elif any(abs(c - expected) <= max(0.05, expected * 0.003) for c in cands):
+            out[v] = "ok"
+        else:
+            out.setdefault(v, "bad")
+    return out
+
+
+def tpsl_lone(text: str, mark: Optional[float], side: str, avg: Optional[float], size: Optional[float]):
+    """Строка, где OCR потерял «--/» целиком: «60.600.0($189.62)>». Если в ней ровно одна цена, она сошлась со
+    своей суммой, а вокруг нет других цифр — вторая цена не задана; TP это или SL — по стороне от рынка.
+    → (tp, sl) | None."""
+    t = norm(text).replace(" ", "")
+    found = _PRICE_AMOUNT.findall(t)
+    if len(found) != 1 or mark is None:
+        return None
+    price_tok, prefix, amt_tok = found[0]
+    whole = re.search(re.escape(price_tok) + r"\(" + re.escape(prefix) + re.escape(amt_tok) + r"\)?", t)
+    if whole is None or re.search(r"\d", t[:whole.start()] + t[whole.end():]):
+        return None
+    v = parse_price(price_tok, mark)
+    if v is None or tpsl_verdicts(t, mark, avg, size).get(v) != "ok":
+        return None
+    is_sl = v > mark if side == "short" else v < mark
+    return (None, v) if is_sl else (v, None)
 
 
 def valid_tpsl(side: str, mark: Optional[float], tp: Optional[float], sl: Optional[float]) -> bool:

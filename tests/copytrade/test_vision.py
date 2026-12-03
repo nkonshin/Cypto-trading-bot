@@ -16,6 +16,13 @@ def reader():
     return PanelReader()
 
 
+@pytest.fixture(autouse=True)
+def fresh_kick_scale():
+    """Кадр без панели ставит паузу перебора масштабов Kick на 20 с — тесты друг другу не мешают."""
+    from copytrade import vision
+    vision._KICK_SCALE.update(s=1.38, fail_at=0.0)
+
+
 @pytest.mark.parametrize("name,mark,balance", [("short_btc_a", 59086.1, 748.7413), ("short_btc_b", 59077.7, 752.9813)])
 def test_real_short_btc(reader, name, mark, balance):
     r = reader.read(cv2.imread(os.path.join(FX, name + ".jpg")), with_balance=True)
@@ -105,7 +112,9 @@ def test_real_hedge_frame_two_cards(reader):
     pos = {p.side: p for p in r.positions}
     assert (pos["long"].size, pos["long"].avg, pos["long"].leverage) == (0.2, 58669.3, 50)
     assert (pos["short"].size, pos["short"].avg, pos["short"].leverage) == (0.2, 58967.2, 50)
-    assert (pos["short"].tp, pos["short"].sl) == (54321.0, 59300.0)
+    # у шорта на экране «59,300.0($66.56)», а OCR во всех масштабах читает сумму как «56.56» — цена с суммой не
+    # сходится, и стопы считаются непрочитанными (бот оставит прежние), а не принимаются наугад
+    assert not pos["short"].tpsl_known or (pos["short"].tp, pos["short"].sl) == (54321.0, 59300.0)
     assert (pos["long"].tp, pos["long"].sl) == (None, 58250.0)
 
 
@@ -198,3 +207,30 @@ def test_kick_second_card_falls_back_to_cut_read(reader, monkeypatch):
     btc, bz = r.positions
     assert (btc.side, btc.size, btc.sl) == ("short", 0.2, 60600.0)
     assert (bz.symbol, bz.size, bz.avg, bz.leverage, bz.tpsl_known) == ("BZUSDT", 60.0, 91.68, 25, False)
+
+
+
+def test_kick_zoom_100_no_stops_row(reader):
+    """02.12: Раст уменьшил зум BitBase (масштаб панели 1.38 → 1.255), и бот двое суток не видел панель.
+    У позиции без стопов строки TP/SL нет совсем — под средней ценой сразу кнопки: это «стопов нет»."""
+    from copytrade import vision
+    r = reader.read(cv2.imread(os.path.join(FX, "kick126_long01_no_tpsl.jpg")), with_balance=True)
+    assert r.ok, r.reason
+    assert reader.scale == 1.255 and r.balance == 577.5362
+    (p,) = r.positions
+    assert (p.symbol, p.side, p.size, p.avg, p.margin) == ("BTCUSDT", "long", 0.1, 52896.6, 96.1792)
+    assert p.tpsl_known and (p.tp, p.sl) == (None, None)
+    # и обратно: после кадра с другим зумом прежний масштаб находится снова
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_btc_long02_bz_cut.jpg")))
+    assert r.ok and reader.scale == vision.KICK_ZOOMS[3] and r.positions[0].sl == 57100.0
+
+
+def test_kick_scale_search_pauses_without_panel():
+    import numpy as np
+    from copytrade import vision
+    blank = np.zeros((1080, 1920, 3), np.uint8)
+    assert vision.geometry(blank).panel is None
+    t = vision._KICK_SCALE["fail_at"]
+    assert t > 0
+    vision.geometry(blank)
+    assert vision._KICK_SCALE["fail_at"] == t                     # следующие 20 с без полного перебора

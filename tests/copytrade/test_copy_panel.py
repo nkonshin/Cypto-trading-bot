@@ -376,3 +376,30 @@ def test_auto_all_coins_toggle():
     assert shared.load_settings()["auto_symbols"] == ["BTCUSDT"]
     run(p.on_callback(*cb_update(FATHER, "copy:autoall")))           # не админ — ничего не меняет
     assert shared.load_settings()["auto_symbols"] == ["BTCUSDT"]
+
+
+def test_shot_retries_when_telegram_times_out(data_dir):
+    """01–03.12: «📸 Кадр» молчал — фото не уходило в Telegram за стандартные 5 с (TimedOut)."""
+    from telegram.error import TimedOut
+    from telegram_ui.copy_panel import CopyPanel
+
+    async def copier():
+        for _ in range(100):
+            cmds = shared.load_settings()["commands"]
+            if cmds:
+                (data_dir / "snapshot.jpg").write_bytes(b"jpg")
+                shared.write_snapshot_info({"cmd": cmds[-1]["id"], "ok": True, "t": time.time(), "online": True})
+                return
+            await asyncio.sleep(0.05)
+
+    async def shot(msg):
+        await asyncio.gather(CopyPanel._send_shot(msg, timeout=3), copier())
+
+    msg = SimpleNamespace(reply_photo=AsyncMock(side_effect=[TimedOut(), None]), reply_text=AsyncMock())
+    run(shot(msg))
+    assert msg.reply_photo.call_count == 2 and msg.reply_photo.call_args.kwargs["write_timeout"] == 60
+    msg.reply_text.assert_not_called()
+    shared.save_settings(commands=[])
+    msg = SimpleNamespace(reply_photo=AsyncMock(side_effect=TimedOut()), reply_text=AsyncMock())
+    run(shot(msg))
+    assert "Telegram не принял фото" in msg.reply_text.call_args[0][0]

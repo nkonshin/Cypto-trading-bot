@@ -1,6 +1,6 @@
 from copytrade.model import Box, Pos
 from copytrade.parse import (find_cards, parse_balance, parse_card, parse_card_cut, parse_form, parse_number,
-                             parse_tab, parse_tpsl, valid_tpsl)
+                             parse_tab, parse_tpsl, tpsl_lone, tpsl_verdicts, valid_tpsl)
 
 
 def B(x, y, text, conf=0.99):
@@ -187,3 +187,27 @@ def test_cut_card_needs_two_matching_size_reads():
     assert parse_card_cut(boxes, sym, "BZUSDT", [None, 60.0])[0].size == 60.0
     assert parse_card_cut(boxes, sym, "BZUSDT", [80.0, 80.0])[0].size == 80.0       # два новых чтения перевесили
     assert parse_card_cut(boxes[:-1], sym, "BZUSDT", [60.0]) == (None, "маржа не прочитана")
+
+
+
+def test_tpsl_amount_checks_price():
+    """Сумма в скобках = |цена − средняя| × объём. 01.12: «60,600.0($189.62)» дважды прочиталось как 60 400,
+    и бот переставил стоп Раста, которого тот не двигал. С проверкой суммы такое чтение отбрасывается."""
+    short = dict(mark=59634.6, avg=59651.9, size=0.2)
+    assert tpsl_verdicts("--/60,600.0($189.62)>", **short) == {60600.0: "ok"}
+    assert tpsl_verdicts("--/60,400.0($189.62)>", **short) == {60400.0: "bad"}
+    assert tpsl_verdicts("43,210.0($3,288.38)/60,600.0(5189.62)", **short) == {43210.0: "ok", 60600.0: "ok"}
+    assert tpsl_verdicts("--/60,600.0(189.62)", mark=59634.6, avg=None, size=None) == {60600.0: "unknown"}
+    long_ = dict(mark=58710.6, avg=58027.5, size=0.2)
+    assert tpsl_verdicts("66,666.0($1,727.7)/57,100.0($185.5)>", **long_) == {66666.0: "ok", 57100.0: "ok"}
+
+
+def test_tpsl_lost_dashes():
+    assert parse_tpsl("/60.600.0($189.62))", 59634.6) == (None, 60600.0)          # «--» потерялось
+    assert parse_tpsl("54,321.0($929.24)/>", 59000.0) == (54321.0, None)
+    assert parse_tpsl("x/60,600.0($189.62)", 59634.6) is None
+    # «--/» потерялось целиком: одна цена, сошлась с суммой → TP или SL по стороне от рынка
+    assert tpsl_lone("60.600.0($18982)>", 59634.6, "short", 59651.9, 0.2) == (None, 60600.0)
+    assert tpsl_lone("43,210.0($3,288.38)", 59634.6, "short", 59651.9, 0.2) == (43210.0, None)
+    assert tpsl_lone("50.6000($189.52)", 59634.6, "short", 59651.9, 0.2) is None       # сумма не сошлась
+    assert tpsl_lone("60.600.0($189.62)/9", 59634.6, "short", 59651.9, 0.2) is None    # рядом ещё цифры

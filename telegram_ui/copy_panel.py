@@ -14,10 +14,11 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import html
+import logging
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 
 from copytrade import shared
@@ -26,6 +27,8 @@ from copytrade.copier import pnl_str
 MODE_NAMES = {"off": "выключено (только смотрю)", "notify": "уведомления без сделок",
               "demo": "демо-счёт BingX", "live": "ЖИВЫЕ ДЕНЬГИ BingX"}
 MODE_BTN = {"off": "Выкл", "notify": "Уведомления", "demo": "Демо", "live": "Живые"}
+
+log = logging.getLogger("copy_panel")
 
 
 def _f(v, digits=4) -> str:
@@ -322,8 +325,19 @@ class CopyPanel:
         when = f"{shared.perm_time(t, '%H:%M:%S')} Пермь ({shared.ago(t)})" if t else "время неизвестно"
         cap = (f"📸 Кадр со стрима {when} · {'в эфире' if info.get('online') else 'стрим офлайн'} · "
                f"{info.get('seen') or ''}")
-        with open(shared.snapshot_path(), "rb") as f:
-            await message.reply_photo(photo=f, caption=cap[:1000])
+        # 01–03.12 фото порой не уходило: Telegram не отвечал за стандартные 5 с (TimedOut) — ответа не было вовсе
+        for attempt in range(2):
+            try:
+                with open(shared.snapshot_path(), "rb") as f:
+                    await message.reply_photo(photo=f, caption=cap[:1000], read_timeout=60, write_timeout=60,
+                                              connect_timeout=20)
+                return
+            except (TimedOut, NetworkError) as e:
+                log.warning("кадр не отправился (попытка %d): %r", attempt + 1, e)
+        try:
+            await message.reply_text("Кадр снят, но Telegram не принял фото (таймаут). Нажми ещё раз через минуту.")
+        except (TimedOut, NetworkError):
+            pass
 
     async def cmd_sl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """/copy_sl 59600 [long|short] [BTCUSDT] — свой SL для копии; дальше бот его только подтягивает."""

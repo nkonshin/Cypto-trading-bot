@@ -2,22 +2,30 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
 
 from copytrade.model import Box, Pos, Reading
 from copytrade.parse import (find_cards, parse_balance, parse_card, parse_card_cut, parse_form, parse_number,
-                             parse_tab, parse_tpsl, valid_tpsl, vote)
+                             parse_tab, parse_tpsl, tpsl_lone, tpsl_verdicts, valid_tpsl, vote)
 
-CARD_CHUNK_H = 90                            # вырезка следующей карточки: строка монеты … ряд средней цены
-CUT_MIN_H = 64                               # обрезанная карточка: видно хотя бы строку объёма и маржи
+# Следующая карточка ищется в окне под строкой монеты предыдущей: её строка монеты на +124 (у позиции без
+# стопов нет строки TP/SL — карточка короче) или на +149 (со строкой TP/SL).
+NEXT_FROM, NEXT_H = 110, 125
+CARD_FULL_H = 82                             # от строки монеты до низа ряда средней цены
+CUT_MIN_H = 56                               # обрезанная карточка: видно хотя бы строку объёма и маржи
+_BUTTONS = (re.compile(r"(?i)clo"), re.compile(r"(?i)rev[eo]r"))   # «Close Position», «Reverse»
 ANCHOR_MIN_SCORE = 0.8
 SIZE_DX, SIZE_W, SIZE_H = 0, 70, 16          # вырезка значения объёма: от левого края панели; dy — в Layout
 PANEL_SCALE, TPSL_SCALE, BAL_SCALE = 2, 4, 3
+# строка TP/SL: (масштаб OCR, сдвиг по y) — по очереди, до первого чтения, где цена сошлась со своей суммой.
+# Мелкий шрифт в цвете: одно и то же чтение рушится от сдвига на пиксель или масштаба 1.375 вместо 1.38.
+TPSL_TRIES = ((TPSL_SCALE, 0), (3, 0), (5, 0), (6, 0), (4, -2), (4, 2))
 PAD = 16
 _ASSETS = os.path.join(os.path.dirname(__file__), "assets")
 
@@ -44,19 +52,31 @@ class Layout:
     mask_x: tuple                  # детектор изменений: с какого x скрывать PnL / маржу-mark-liq / суммы TP-SL
     cut_last: bool                 # последнюю карточку можно читать обрезанной снизу
     size_dy: int                   # вырезка значения объёма: от строки монеты (выше — заденет подпись «(BTC)»)
+    scales: Optional[tuple] = None  # Kick: масштаб панели ищется в этом диапазоне; size/anchor_search/
+    #                                 panel_bottom/balance тогда — в координатах исходного кадра 1920×1080,
+    #                                 anchor_at = (0, 0), panel — от якоря
 
 
 # Twitch (до 30.11.2026): ультраширокая сцена 1720×720, эталон — кадр short_btc_a.
 TWITCH = Layout("twitch", (1720, 720), "tabs_anchor.png", (395, 431), (250, 60, 410, 600), (275, 428, 350, 140),
                 625, 149, (275, 622, 200, 50), (280, 95, 120, 16), (420, 145, 200, 25), (165, 84, 185, 18),
                 (240, 110, 260), False, 38)
-# Kick (с 30.11.2026): сцена 16:9, панель BitBase в 1.38 раза крупнее и уже. Кадр 1920×1080 сжимается до
-# 1391×783 — шрифт и вертикальные отступы совпадают с Twitch. Левый край панели взят на 130 px левее якоря,
-# чтобы колонки легли в те же диапазоны x, что и на Twitch (маржа ≈ 97, правая колонка ≥ 212).
-# Вторая карточка уходит под нижнее меню приложения (Home/Markets/Trade) — читается обрезанной.
-KICK = Layout("kick", (1391, 783), "tabs_anchor_kick.png", (373, 353), (235, 30, 300, 610), (243, 350, 265, 140),
-              626, 149, (15, 680, 250, 50), None, None, (66, 84, 196, 18), (170, 90, 160), True, 40)
+# Kick (с 30.11.2026): сцена 16:9, панель BitBase крупнее, чем на Twitch, и Раст меняет её масштаб (30.11 —
+# 1.38, 02.12 — 1.26). Масштаб ищется по якорю, кадр сжимается на него — шрифт и вертикальные отступы
+# совпадают с Twitch. Левый край панели — на 130 px левее якоря, чтобы колонки легли в те же диапазоны x, что
+# и на Twitch (маржа ≈ 97–107, правая колонка ≥ 212). Нижние карточки уходят под меню приложения
+# (Home/Markets/Trade) — последняя читается обрезанной.
+KICK = Layout("kick", (1920, 1080), "tabs_anchor_kick.png", (0, 0), (300, 40, 460, 860), (-130, -3, 367, 140),
+              864, 149, (15, 920, 380, 85), None, None, (66, 84, 296, 18), (170, 90, 160), True, 40,
+              scales=(1.10, 1.56))
+# У Kick ширина панели и строки TP/SL — в пикселях исходного кадра (окно BitBase ≈ 357 px, вырезка чуть шире):
+# в приведённом кадре она 367/масштаб; правее — уже график, его текст ломает разбор строки TP/SL.
 _TEMPLATES = {}
+_KICK_SCALE = {"s": 1.38, "fail_at": 0.0}   # последний найденный масштаб; когда в последний раз не нашли вовсе
+# Масштаб панели при зуме браузера 100% (02.12) и другие шаги зума. Уточнённый масштаб «дрожит» на ±0.3%, а
+# OCR от этого ломается (1.3825 вместо 1.38 — «средняя цена не прочитана»), поэтому он притягивается к сетке.
+KICK_ZOOMS = tuple(round(1.255 * z, 4) for z in (0.8, 0.9, 1.0, 1.1, 1.25))
+RESCAN_EVERY = 20.0                         # панели нет ни в каком масштабе — полный перебор не чаще раза в 20 с
 
 
 def layout_for(frame: np.ndarray) -> Layout:
@@ -74,6 +94,82 @@ def _template(layout: Layout) -> np.ndarray:
     if layout.template not in _TEMPLATES:
         _TEMPLATES[layout.template] = cv2.imread(os.path.join(_ASSETS, layout.template), cv2.IMREAD_GRAYSCALE)
     return _TEMPLATES[layout.template]
+
+
+def _match(gray: np.ndarray, tpl: np.ndarray):
+    if gray.shape[0] < tpl.shape[0] or gray.shape[1] < tpl.shape[1]:
+        return 0.0, (0, 0)
+    _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED))
+    return score, loc
+
+
+def _scaled(tpl: np.ndarray, k: float) -> np.ndarray:
+    return cv2.resize(tpl, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+
+
+def kick_scale(full: np.ndarray, now: Optional[float] = None) -> Optional[float]:
+    """Масштаб панели на кадре Kick 1920×1080 (во сколько раз она крупнее эталона Twitch) или None.
+    Сначала проверяется прежний масштаб (один поиск), при промахе — перебор по половинному кадру и уточнение."""
+    now = now or time.time()
+    x, y, w, h = KICK.anchor_search
+    g = cv2.cvtColor(full[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
+    tpl = _template(KICK)
+    if _match(g, _scaled(tpl, _KICK_SCALE["s"]))[0] >= ANCHOR_MIN_SCORE:
+        return _KICK_SCALE["s"]
+    if now - _KICK_SCALE["fail_at"] < RESCAN_EVERY:
+        return None
+    half = cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    lo, hi = KICK.scales
+    coarse = max(np.arange(lo, hi, 0.01), key=lambda k: _match(half, _scaled(tpl, k / 2))[0])
+    _, (ax, ay) = _match(g, _scaled(tpl, coarse))
+    # уточнение — по тому, что важно для чтения: участок у якоря, сжатый на k, против исходного шаблона
+    th, tw = tpl.shape
+    crop = g[max(0, ay - 12):ay + int(th * coarse) + 12, max(0, ax - 12):ax + int(tw * coarse) + 12]
+
+    def fit(k):
+        return _match(cv2.resize(crop, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA), tpl)[0]
+    score, k = max((fit(k), round(float(k), 4)) for k in np.arange(coarse - 0.02, coarse + 0.021, 0.0025))
+    near = min(KICK_ZOOMS, key=lambda z: abs(z - k))
+    if abs(near - k) <= near * 0.012:     # шаги зума браузера: 1.38 и 1.255 — это 110% и 100%
+        k, score = near, fit(near)
+    if score >= ANCHOR_MIN_SCORE:
+        _KICK_SCALE["s"] = k
+        return k
+    _KICK_SCALE["fail_at"] = now
+    return None
+
+
+class Geo(NamedTuple):
+    """Кадр, приведённый к масштабу эталона, и где на нём панель."""
+    layout: Layout
+    frame: np.ndarray
+    panel: Optional[tuple]          # (x, y, w, h): вкладки + первая карточка; None — панели не видно
+    bottom: int                     # ниже карточек нет
+    balance: tuple                  # «Assets Value»
+    scale: float
+    tpsl: tuple                     # строка TP/SL: (dx от левого края панели, dy от строки монеты, w, h)
+
+
+def geometry(raw: np.ndarray) -> Geo:
+    L = layout_for(raw)
+    if L.scales is None:
+        f = to_ref(raw, L)
+        off = locate(f, L)
+        panel = None if off is None else (L.panel[0] + off[0], L.panel[1] + off[1], L.panel[2], L.panel[3])
+        return Geo(L, f, panel, L.panel_bottom, L.balance, 1.0, L.tpsl)
+    full = to_ref(raw, L)
+    found = kick_scale(full)
+    k = found or _KICK_SCALE["s"]
+    f = cv2.resize(full, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
+    sc = lambda r: tuple(int(round(v / k)) for v in r)
+    panel = None
+    if found is not None:
+        x, y, w, h = sc(L.anchor_search)
+        score, (ax, ay) = _match(cv2.cvtColor(f[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY), _template(L))
+        if score >= ANCHOR_MIN_SCORE:
+            panel = (ax + x + L.panel[0], ay + y + L.panel[1], int(L.panel[2] / k), L.panel[3])
+    dx, dy, tw, th = L.tpsl
+    return Geo(L, f, panel, int(L.panel_bottom / k), sc(L.balance), k, (dx, dy, int(tw / k), th))
 
 
 def locate(frame: np.ndarray, layout: Layout = TWITCH):
@@ -122,6 +218,7 @@ class PanelReader:
                            inter_op_num_threads=1)
         self.ocr = ocr
         self.layout = TWITCH
+        self.tpsl = TWITCH.tpsl
         self._form = (None, None)
         self._form_at = 0.0
 
@@ -194,24 +291,40 @@ class PanelReader:
         if pos is None:
             return None, why
         tp = sl = None
-        dx, dy, tw, th = self.layout.tpsl
-        parsed = self._read_tpsl(frame, (cx + dx, cy + sym_box.y + dy, tw, th), side, pos.mark)
+        dx, dy, tw, th = self.tpsl
+        parsed = self._read_tpsl(frame, (cx + dx, cy + sym_box.y + dy, tw, th), side, pos.mark, pos.avg, pos.size)
         known = parsed is not None
         if known:
             tp, sl = parsed
         return Pos(pos.symbol, side, pos.size, pos.avg, pos.margin, pos.mark, tp, sl, known, pos.lev), ""
 
-    def _read_tpsl(self, frame, rect, side, mark):
-        """(tp, sl) | None. Уверенное чтение (conf ≥ 0.75) принимается сразу. Иначе строка перечитывается в двух
-        других масштабах и принимается значение, совпавшее в двух чтениях: на Kick у верно прочитанной строки
-        «--/60,600.0($189.62)» уверенность 0.71–0.81, и стоп Раста по шорту 30.11 не прочитался ни разу."""
+    def _read_tpsl(self, frame, rect, side, mark, avg=None, size=None):
+        """(tp, sl) | None.
+        • Строки TP/SL нет, на её месте кнопки «Close Position / Reverse» — у Раста стопов нет: (None, None).
+        • Сумма в скобках — (цена − средняя) × объём: если она сошлась с ценой, чтение верное. Не сошлась —
+          чтение отбрасывается: 01.12 «60,600.0($189.62)» дважды прочиталось как «60,400», и бот переставлял стоп.
+        • Иначе уверенное чтение (conf ≥ 0.75) или два совпавших чтения в разных масштабах (на Kick у верно
+          прочитанной строки уверенность 0.71–0.81)."""
         reads = []
-        for sc in (TPSL_SCALE, 3, 5):
-            tb = self.ocr_boxes(frame, rect, sc)
-            parsed = parse_tpsl(" ".join(b.text for b in sorted(tb, key=lambda b: b.x)), mark)
+        x, y, w, h = rect
+        for i, (sc, dy) in enumerate(TPSL_TRIES):
+            tb = self.ocr_boxes(frame, (x, y + dy, w, h), sc)
+            text = " ".join(b.text for b in sorted(tb, key=lambda b: b.x))
+            if i == 0 and all(r.search(text) for r in _BUTTONS):
+                self.last_tpsl = ["строки TP/SL нет"]
+                return None, None
+            parsed = parse_tpsl(text, mark) or tpsl_lone(text, mark, side, avg, size)
             if parsed is not None and not valid_tpsl(side, mark, *parsed):
                 parsed = None
-            if sc == TPSL_SCALE and parsed is not None and all(b.conf >= 0.75 for b in tb):
+            if parsed is not None:
+                verdict = tpsl_verdicts(text, mark, avg, size)
+                checks = [verdict.get(v, "unknown") for v in parsed if v is not None]
+                if "bad" in checks:
+                    parsed = None
+                elif checks and all(c == "ok" for c in checks):
+                    self.last_tpsl = reads + [parsed]
+                    return parsed
+            if i == 0 and parsed is not None and all(b.conf >= 0.75 for b in tb):
                 self.last_tpsl = [parsed]
                 return parsed
             reads.append(parsed)
@@ -249,17 +362,16 @@ class PanelReader:
 
     def read(self, frame: np.ndarray, with_balance: bool = False, known: dict = None) -> Reading:
         now = time.time()
-        L = self.layout = layout_for(frame)
-        frame = to_ref(frame, L)
+        G = geometry(frame)
+        L, frame = G.layout, G.frame
+        self.layout, self.scale, self.tpsl = L, G.scale, G.tpsl
         balance = None
         if with_balance:
-            balance = parse_balance(self.ocr_boxes(frame, L.balance, BAL_SCALE))
-        off = locate(frame, L)
-        if off is None:
+            balance = parse_balance(self.ocr_boxes(frame, G.balance, BAL_SCALE))
+        if G.panel is None:
             return Reading(False, (), None, balance, "панель позиций не видна", now)
-        px0, py0 = L.panel[0] + off[0], L.panel[1] + off[1]
-        pw = L.panel[2]
-        boxes = self.ocr_boxes(frame, (px0, py0, pw, L.panel[3]), PANEL_SCALE)
+        px0, py0, pw, ph = G.panel
+        boxes = self.ocr_boxes(frame, (px0, py0, pw, ph), PANEL_SCALE)
         self.last_boxes = boxes
         n = parse_tab(boxes)
         if n is None:
@@ -276,15 +388,20 @@ class PanelReader:
         if pos is None:
             return Reading(False, (), n, balance, why, now)
         positions = [pos]
+        prev = py0 + sym_box.y                        # строка монеты предыдущей карточки
         for i in range(1, n):
-            top = int(py0 + sym_box.y + i * L.card_pitch - 8)
-            cut = top + CARD_CHUNK_H > L.panel_bottom
-            if cut and not (L.cut_last and i == n - 1 and L.panel_bottom - top >= CUT_MIN_H):
-                return Reading(False, (), n, balance, f"у него {n} позиций, на экране видно только {i}", now)
-            cb = self.ocr_boxes(frame, (px0, top, pw, L.panel_bottom - top if cut else CARD_CHUNK_H), PANEL_SCALE)
+            top = int(prev + NEXT_FROM)
+            hidden = Reading(False, (), n, balance, f"у него {n} позиций, на экране видно только {i}", now)
+            if top + 30 > G.bottom:
+                return hidden
+            cb = self.ocr_boxes(frame, (px0, top, pw, min(NEXT_H, G.bottom - top)), PANEL_SCALE)
             cs = find_cards(cb)
             if len(cs) != 1:
                 return Reading(False, (), n, balance, f"карточка позиции №{i + 1} не найдена", now)
+            prev = top + cs[0][0].y
+            cut = prev + CARD_FULL_H > G.bottom
+            if cut and not (L.cut_last and i == n - 1 and prev + CUT_MIN_H <= G.bottom):
+                return hidden
             read_card = self._read_cut_card if cut else self._read_card
             p, why = read_card(frame, px0, top, cb, cs[0][0], cs[0][1], known)
             if p is None and not cut and L.cut_last:
@@ -314,13 +431,14 @@ class ChangeDetector:
 
     @staticmethod
     def _sig(frame: np.ndarray) -> np.ndarray:
-        L = layout_for(frame)
-        frame = to_ref(frame, L)
-        dx, dy = locate(frame, L) or (0, 0)
-        x, y, cw = L.panel[0] + dx, max(0, L.panel[1] + dy), L.panel[2]
+        G = geometry(frame)
+        L, frame = G.layout, G.frame
+        if G.panel is None:                               # панели нет: появится — подпись сменит форму
+            return np.zeros((1, 1), np.int16)
+        x, y, cw = G.panel[0], max(0, G.panel[1]), G.panel[2]
         h = ChangeDetector.SIG_H
         g = np.zeros((h, cw), np.int16)
-        bottom = min(y + h, L.panel_bottom)               # ниже — баланс / меню приложения
+        bottom = min(y + h, G.bottom)                     # ниже — баланс / меню приложения
         if bottom > y:
             g[:bottom - y] = cv2.cvtColor(frame[y:bottom, x:x + cw], cv2.COLOR_BGR2GRAY).astype(np.int16)
         pnl_x, val_x, tpsl_x = L.mask_x

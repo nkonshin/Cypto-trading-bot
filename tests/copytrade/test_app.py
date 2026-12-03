@@ -271,3 +271,33 @@ def test_set_sl_command(app):
     asyncio.run(app.apply_settings())
     assert "SL SHORT BTCUSDT → 59 800" in app.tg.texts()[-1]
     assert app.adapter.stops[BTC]["sl"] == 59800.0
+
+
+def test_blind_reminder_every_30_min(app):
+    """02.12: панель не видна двое суток, а сообщение было одно — в первые 3 минуты."""
+    from types import SimpleNamespace
+    from copytrade import main as m
+    from copytrade.model import Reading
+    app.source = SimpleNamespace(online=True, last_error="")
+    app.started -= 3600
+    app.tracker.last_ok = time.time() - 200
+    app.tracker.last_reading = Reading(False, (), None, None, "панель позиций не видна", time.time())
+
+    async def tick(t):
+        real = time.time
+        m.time.time = lambda: t
+        try:
+            task = asyncio.ensure_future(app.watchdog_loop())
+            await asyncio.sleep(0.01)
+            task.cancel()
+        finally:
+            m.time.time = real
+    now = time.time()
+    asyncio.run(tick(now))
+    assert app.tg.texts()[-1].startswith("Не вижу панель позиции Раста больше 3 мин (панель позиций не видна)")
+    n = len(app.tg.sent)
+    asyncio.run(tick(now + 600))
+    assert len(app.tg.sent) == n                                     # через 10 мин — тишина
+    asyncio.run(tick(now + 1900))
+    assert app.tg.texts()[-1].startswith("⚠️ Всё ещё не вижу панель позиции Раста — уже 35 мин")
+    assert m.dur(2 * 86400 + 3 * 3600) == "2 д 3 ч" and m.dur(3 * 3600 + 300) == "3 ч 05 мин"
