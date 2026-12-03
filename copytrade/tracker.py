@@ -36,6 +36,16 @@ class Tracker:
             return float("inf")
         return (now or time.time()) - self.last_ok
 
+    def pending(self) -> bool:
+        """Прочитано, но ещё не подтверждено: новый набор позиций или новые TP/SL."""
+        if self._cand_key is not None and (self.confirmed is None or self._cand_key != _key(self.confirmed.values())):
+            return True
+        for k, (val, n) in self._tpsl_cand.items():
+            cur = (self.confirmed or {}).get(k)
+            if cur is not None and n < self.confirm_n and (not cur.tpsl_known or (cur.tp, cur.sl) != val):
+                return True
+        return False
+
     def _size_changed_without_margin(self, r: Reading) -> bool:
         """Изолированная маржа: объём не может измениться, а маржа остаться прежней — значит, OCR ошибся."""
         if not self.confirmed:

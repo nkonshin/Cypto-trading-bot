@@ -1,0 +1,141 @@
+"""Обработка кадров при 5 кадр/с: свежий кадр без очереди, подтверждение неизменной панелью, баланс не на каждое чтение."""
+import asyncio
+
+import pytest
+
+from copytrade import shared
+from copytrade.exchange import MarketInfo, PaperAdapter
+from copytrade.model import Pos, Reading
+from copytrade.tracker import Tracker
+
+BTC = "BTC/USDT:USDT"
+P1 = Pos("BTCUSDT", "short", 0.1, 52036.3, 86.7, 52047.9, 51501.0, 52211.0, True)
+
+
+class FakeTG:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, msg):
+        self.sent.append(getattr(msg, "text", msg))
+
+
+class FakeReader:
+    """Отдаёт заранее заданные чтения по очереди; помнит, сколько раз читали и с балансом ли."""
+
+    def __init__(self, *readings):
+        self.readings = list(readings)
+        self.calls = []
+
+    def read(self, frame, with_balance=False, known=None):
+        self.calls.append((frame, with_balance))
+        r = self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+        return Reading(r.ok, r.positions, r.n_tab, 458.48 if with_balance else None, r.reason, 0.0)
+
+
+class FakeDetector:
+    """changed(frame) — кадр с именем, начинающимся на «new», считается изменённым относительно запомненного."""
+
+    def __init__(self):
+        self.ref = None
+
+    def changed(self, frame):
+        return self.ref is None or frame != self.ref
+
+    def remember(self, frame):
+        self.ref = frame
+
+
+@pytest.fixture
+def make_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(shared, "DATA_DIR", str(tmp_path))
+    from copytrade import main as m
+
+    def fake_paper(equity=200.0, hedged=False):
+        return PaperAdapter(markets={BTC: MarketInfo(BTC, 0.0001, 0.0001)}, price_fn=lambda s: 52000.0, equity=equity)
+    monkeypatch.setattr(m, "PaperAdapter", fake_paper)
+    monkeypatch.setattr(m.App, "save_frame", lambda self, tag: None)
+
+    def make(*readings):
+        a = m.App(source=object(), reader=FakeReader(*readings), notifier=FakeTG())
+        a.detector = FakeDetector()
+        a.tracker = Tracker(confirm_n=2)
+        asyncio.run(a.set_mode("notify"))
+        return a
+    return make
+
+
+def feed(app, frames):
+    async def go():
+        for frame, t in frames:
+            await app.on_frame(frame, None, now=t)
+    asyncio.run(go())
+
+
+def test_unchanged_panel_confirms_without_second_ocr(make_app):
+    """Прочитали кадр, через 0.4 с+ панель та же — это и есть подтверждение: второе распознавание (1.5–3 с) не нужно."""
+    app = make_app(Reading(True, (P1,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.2), ("a", 1000.5)])
+    assert len(app.reader.calls) == 1
+    assert app.tracker.confirmed is not None and app.tracker.confirmed[("BTCUSDT", "short")].sl == 52211.0
+    assert any("Вижу панель Раста" in t for t in app.tg.sent)
+
+
+def test_change_is_read_at_once_and_confirmed_by_next_stable_frame(make_app):
+    p2 = Pos("BTCUSDT", "short", 0.2, 52036.3, 173.4, 52047.9, 51501.0, 52211.0, True)
+    app = make_app(Reading(True, (P1,), 1), Reading(True, (p2,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.5)])                    # базовая линия
+    feed(app, [("new", 1001.0), ("new", 1001.2), ("new", 1001.5)])
+    assert len(app.reader.calls) == 2                            # одно чтение на изменение
+    assert app.tracker.confirmed[("BTCUSDT", "short")].size == 0.2
+
+
+def test_changed_again_before_confirmation_reads_again(make_app):
+    """Переходный кадр (анимация): следующий кадр уже другой — читаем его, подтверждения по старому нет."""
+    app = make_app(Reading(True, (P1,), 1))
+    feed(app, [("a", 1000.0), ("b", 1000.5), ("b", 1001.0)])
+    assert len(app.reader.calls) == 2
+
+
+def test_blind_start_does_not_read_every_frame(make_app):
+    """Панели нет — не крутим распознавание на каждом из 5 кадров в секунду."""
+    app = make_app(Reading(False, (), None, None, "панель позиций не видна"))
+    feed(app, [("a", 1000.0 + i * 0.2) for i in range(25)])      # 5 с одного и того же кадра
+    assert len(app.reader.calls) <= 3
+
+
+def test_balance_read_only_when_stale(make_app):
+    """Баланс («Assets Value», +0.25 с) — не в каждом чтении, а раз в минуту: к моменту сделки он и так свежий."""
+    p2 = Pos("BTCUSDT", "short", 0.2, 52036.3, 173.4, 52047.9, 51501.0, 52211.0, True)
+    app = make_app(Reading(True, (P1,), 1), Reading(True, (p2,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.5)])
+    app.last_balance = 1000.0
+    feed(app, [("new", 1010.0)])
+    assert app.reader.calls[0][1] is True and app.reader.calls[1][1] is False
+
+
+def test_latest_frame_wins_while_busy(make_app):
+    """Пока идёт чтение, кадры не копятся в очередь: следующим читается самый свежий."""
+    from copytrade import main as m
+    app = make_app(Reading(True, (P1,), 1))
+
+    class Src:
+        async def frames(self):
+            for f in ("f1", "f2", "f3", "f4"):
+                yield f
+                await asyncio.sleep(0.01)
+    seen = []
+
+    async def slow_on_frame(frame, loop=None, now=None):
+        seen.append(frame)
+        await asyncio.sleep(0.05)
+    app.source = Src()
+    app.on_frame = slow_on_frame
+
+    async def go():
+        task = asyncio.create_task(app.vision_loop())
+        await app.frames_loop()
+        await asyncio.sleep(0.12)
+        task.cancel()
+    asyncio.run(go())
+    assert seen[0] == "f1" and seen[-1] == "f4" and len(seen) < 4

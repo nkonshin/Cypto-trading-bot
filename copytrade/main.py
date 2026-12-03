@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from collections import deque
+from dataclasses import replace
 from typing import Optional
 
 import aiohttp
@@ -25,7 +26,12 @@ from copytrade.vision import ChangeDetector, PanelReader
 log = logging.getLogger("copier")
 CHANNEL = os.environ.get("COPY_CHANNEL", "rastpentagon")
 PLATFORMS = [p.strip() for p in os.environ.get("COPY_PLATFORMS", "kick,twitch").split(",") if p.strip()]   # порядок проверки
-HEARTBEAT_OK, HEARTBEAT_BLIND, BALANCE_EVERY = 60, 20, 300
+HEARTBEAT_OK, HEARTBEAT_BLIND, BALANCE_EVERY = 60, 20, 60
+# Кадр, прочитанный и ждущий подтверждения, подтверждается кадром не раньше чем через CONFIRM_GAP с, если панель
+# на нём не изменилась (анимации интерфейса короче). Раньше подтверждало второе распознавание следующего
+# ключевого кадра: +4.2 с ожидания кадра и +1.5–3 с OCR.
+CONFIRM_GAP = 0.4
+START_EVERY = 2.0             # панели ещё ни разу не видели — читать не чаще (кадров 5 в секунду)
 HIS_BALANCE_MAX_AGE = 15 * 60
 ALERT_AFTER = 180
 BLIND_REMIND = 30 * 60        # панель не видна, а стрим идёт — напоминать каждые 30 мин (02.12 бот молча слеп двое суток)
@@ -103,6 +109,9 @@ class App:
         self.prices: dict = {}             # монета -> цена BingX (для PnL Раста в /copy)
         self.exch_pos: dict = {}           # (монета, сторона) -> позиция на бирже: вход, PnL (для статуса)
         self.latest, self.latest_t = None, 0.0     # последний кадр со стрима (для «📸 Кадр»)
+        self.frame_no = 0
+        self.frame_ready = asyncio.Event()
+        self.read_t = 0.0                          # когда пришёл кадр, прочитанный последним
         self.blind_alerted = False
         self.blind_alert_at = 0.0
         self.offline_alerted = False
@@ -219,35 +228,62 @@ class App:
 
     # ---------- циклы ----------
     async def frames_loop(self) -> None:
-        loop = asyncio.get_running_loop()
+        """Только принимает кадры: последний — в self.latest. Распознавание — в vision_loop, без очереди."""
         async for frame in self.source.frames():
-            await self.on_frame(frame, loop)
+            self.latest, self.latest_t = frame, time.time()
+            self.frame_no += 1
+            self.frame_ready.set()
 
-    async def on_frame(self, frame, loop=None) -> None:
-        now = time.time()
-        self.latest, self.latest_t = frame, now
-        ok = self.tracker.last_reading is not None and self.tracker.last_reading.ok
-        pending = (self.tracker._cand_key is not None and self.tracker.confirmed is not None
-                   and self.tracker._cand_key != _key(self.tracker.confirmed.values()))
+    async def vision_loop(self) -> None:
+        """Читает самый свежий кадр; пока шло чтение или сделка, промежуточные кадры просто пропускаются."""
+        loop = asyncio.get_running_loop()
+        done = 0
+        while True:
+            await self.frame_ready.wait()
+            self.frame_ready.clear()
+            if self.frame_no == done:
+                continue
+            done = self.frame_no
+            try:
+                await self.on_frame(self.latest, loop, self.latest_t)
+            except Exception:
+                log.exception("кадр")
+
+    async def on_frame(self, frame, loop=None, now: Optional[float] = None) -> None:
+        now = now or time.time()
+        if self.latest is not frame:
+            self.latest, self.latest_t = frame, now
+        t = self.tracker
+        ok = t.last_reading is not None and t.last_reading.ok
+        pending = t.pending()
         changed = self.detector.changed(frame)
-        why = ("изменение" if changed else "подтверждение" if pending else "старт" if self.tracker.confirmed is None
-               else "контроль" if now - self.last_ocr > (HEARTBEAT_OK if ok else HEARTBEAT_BLIND) else "")
+        if not changed and pending and ok:
+            # панель та же, что на прочитанном кадре: подтверждает сам кадр, второе распознавание не нужно
+            if now - self.read_t >= CONFIRM_GAP:
+                log.info("подтверждено: панель не менялась %.1f с", now - self.read_t)
+                await self._apply(t.update(replace(t.last_reading, ts=now)), t.last_reading)
+            return
+        why = ("изменение" if changed else
+               "старт" if t.confirmed is None and now - self.last_ocr >= START_EVERY else
+               "контроль" if now - self.last_ocr > (HEARTBEAT_OK if ok else HEARTBEAT_BLIND) else "")
         if not why:
             return
-        # баланс читаем при любом изменении панели: к моменту сделки он должен быть свежим
-        with_bal = changed or pending or now - self.last_balance > BALANCE_EVERY
+        with_bal = now - self.last_balance > BALANCE_EVERY
         known = self.rast_now()
+        t0 = time.time()
         if loop is None:
             reading = self.reader.read(frame, with_bal, known)
         else:
             reading = await loop.run_in_executor(None, self.reader.read, frame, with_bal, known)
-        log.info("OCR (%s) %.1f с: %s", why, time.time() - now, "ok" if reading.ok else reading.reason)
-        self.last_ocr = now
+        log.info("OCR (%s) %.1f с: %s", why, time.time() - t0, "ok" if reading.ok else reading.reason)
+        self.last_ocr, self.read_t = now, now
         self.detector.remember(frame)
         if reading.balance:
             self.his_balance, self.last_balance = reading.balance, now
         self.frame = frame
-        events = self.tracker.update(reading)
+        await self._apply(t.update(reading), reading)
+
+    async def _apply(self, events, reading) -> None:
         if events:
             self.save_frame("_".join(e.kind for e in events))
         elif not reading.ok and reading.reason != self.last_reason:
@@ -504,6 +540,7 @@ class App:
             "auto": bool(self.settings.get("auto")),
             "seen_ok": bool(lr and lr.ok), "reason": lr.reason if lr else "", "blind_for": t.blind_for(),
             "his_positions": his, "his_balance": self.his_balance, "our_positions": ours, "own_positions": own,
+            "lag": getattr(self.source, "lag", None),
             "started": self.started, "last_frame": self.latest_t, "last_ocr": self.last_ocr,
             "last_ok": t.last_ok, "last_balance": self.last_balance,
             "our_equity": self.our_equity, "paused_until": self.settings.get("paused_until") or 0,
@@ -513,7 +550,8 @@ class App:
 
     async def run(self) -> None:
         await self.set_mode(self.settings["mode"])
-        await asyncio.gather(self.frames_loop(), self.settings_loop(), self.watchdog_loop(), self.status_loop())
+        await asyncio.gather(self.frames_loop(), self.vision_loop(), self.settings_loop(), self.watchdog_loop(),
+                             self.status_loop())
 
 
 def main() -> None:
