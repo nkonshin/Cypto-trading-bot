@@ -143,6 +143,7 @@ class App:
         self.read_t = 0.0                          # когда пришёл кадр, прочитанный последним
         self.tpsl_until = 0.0                      # до какого времени дочитывать неизвестные TP/SL
         self.unread_since = 0.0                    # с какого кадра строка TP/SL видна, но не сходится
+        self.ocr_dur = 0.0                         # сколько шло последнее распознавание
         self.blind_alerted = False
         self.blind_alert_at = 0.0
         self.offline_alerted = False
@@ -325,6 +326,9 @@ class App:
         stops_unknown = any(not p.tpsl_known for p in (t.confirmed or {}).values())
         unread = ok and t.last_reading.tpsl_unread
         retry = TPSL_RETRY if not unread or now - self.unread_since < UNREAD_FAST else UNREAD_SLOW
+        # 03.12: с двумя позициями чтение на сервере шло 5–9 с, и перечитывания стопов раз в 2 с занимали всё
+        # время — новые действия Раста ждали очереди. Перечитывания — не больше половины времени.
+        retry = max(retry, 2 * self.ocr_dur)
         why = ("изменение" if changed else
                "старт" if t.confirmed is None and now - self.last_ocr >= START_EVERY else
                "стопы" if (unread or (stops_unknown and now < self.tpsl_until)) and now - self.last_ocr >= retry else
@@ -334,11 +338,19 @@ class App:
         with_bal = now - self.last_balance > BALANCE_EVERY
         known = self.rast_now()
         t0 = time.time()
-        if loop is None:
-            reading = self.reader.read(frame, with_bal, known)
-        else:
-            reading = await loop.run_in_executor(None, self.reader.read, frame, with_bal, known)
-        log.info("OCR (%s) %.1f с: %s", why, time.time() - t0, "ok" if reading.ok else reading.reason)
+        reading = None
+        reread = getattr(self.reader, "reread_tpsl", None)
+        if why == "стопы" and unread and reread is not None and not with_bal:
+            # панель не менялась, не сошлась только строка TP/SL — перечитать её одну, а не всю панель
+            reading = (reread(frame, t.last_reading) if loop is None
+                       else await loop.run_in_executor(None, reread, frame, t.last_reading))
+        if reading is None:
+            if loop is None:
+                reading = self.reader.read(frame, with_bal, known)
+            else:
+                reading = await loop.run_in_executor(None, self.reader.read, frame, with_bal, known)
+        self.ocr_dur = time.time() - t0
+        log.info("OCR (%s) %.1f с: %s", why, self.ocr_dur, "ok" if reading.ok else reading.reason)
         self.last_ocr, self.read_t = now, now
         self.detector.remember(frame)
         if reading.balance:

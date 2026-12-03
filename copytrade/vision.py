@@ -5,7 +5,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple, Optional
 
 import cv2
@@ -505,6 +505,29 @@ class PanelReader:
         self.tpsl_rects.append(None)
         return Pos(symbol, side, pos.size, k.avg if same else None, pos.margin,
                    lev=k.leverage if k is not None else None), ""
+
+    def reread_tpsl(self, frame: np.ndarray, last: Reading) -> Optional[Reading]:
+        """Перечитать только непрочитанные строки TP/SL последнего полного чтения (панель с тех пор не менялась —
+        прямоугольники строк те же). None — не получится (нет прямоугольников / панели) → нужно полное чтение."""
+        rects = list(self.tpsl_rects)
+        if last is None or not last.ok or len(rects) != len(last.positions):
+            return None
+        todo = [i for i, p in enumerate(last.positions) if not p.tpsl_known and rects[i] is not None]
+        if not todo:
+            return None
+        G = geometry(frame)
+        if G.panel is None:
+            return None
+        self.layout, self.scale, self.tpsl = G.layout, G.scale, G.tpsl
+        self.tpsl_unread = False
+        positions = list(last.positions)
+        for i in todo:
+            p = positions[i]
+            parsed = self._read_tpsl(G.frame, rects[i], p.side, p.mark, p.avg, p.size)
+            if parsed is not None:
+                positions[i] = replace(p, tp=parsed[0], sl=parsed[1], tpsl_known=True)
+        self.tpsl_rects = rects
+        return Reading(True, tuple(positions), last.n_tab, None, "", time.time(), tpsl_unread=self.tpsl_unread)
 
     def read(self, frame: np.ndarray, with_balance: bool = False, known: dict = None) -> Reading:
         now = time.time()

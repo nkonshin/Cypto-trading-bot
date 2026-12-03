@@ -184,3 +184,43 @@ def test_naked_alert_says_unread_not_no_stops(make_app):
     app.tracker.last_reading = Reading(True, (no_stops,), 1, tpsl_unread=True)
     (p,) = app.rast_for_alerts().values()
     assert not p.tpsl_known                                      # «строку TP/SL не прочитал», а не «стопов нет»
+
+
+class RereadReader(FakeReader):
+    """Умеет перечитать одну строку TP/SL: возвращает заданные чтения по очереди."""
+
+    def __init__(self, *readings, rereads=()):
+        super().__init__(*readings)
+        self.rereads = list(rereads)
+        self.reread_calls = 0
+
+    def reread_tpsl(self, frame, last):
+        self.reread_calls += 1
+        return self.rereads.pop(0) if self.rereads else None
+
+
+def test_unverified_stops_are_reread_without_full_panel_ocr(make_app):
+    """04.12: перечитывание строки TP/SL — только её, а не всей панели (на сервере 0.2 с против 1–3 с)."""
+    no_stops = Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8, None, None, True)
+    unread = Reading(True, (Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8),), 1, tpsl_unread=True)
+    with_stops = Reading(True, (Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8, 52950.0, 54650.0, True),), 1)
+    app = make_app(Reading(True, (no_stops,), 1), unread)
+    app.reader = RereadReader(Reading(True, (no_stops,), 1), unread, rereads=[unread, with_stops, with_stops])
+    feed(app, [("a", 1000.0), ("a", 1000.5)])
+    feed(app, [("b", 1100.0)])                                   # полное чтение: строка не сошлась
+    full = len(app.reader.calls)
+    app.last_balance = 1100.0                                     # баланс свежий — перечитывание без него
+    feed(app, [("b", 1100.0 + i * 0.5) for i in range(1, 12)])
+    assert app.reader.reread_calls >= 2 and len(app.reader.calls) == full
+    assert app.tracker.confirmed[("BTCUSDT", "short")].sl == 54650.0
+
+
+def test_slow_reads_do_not_eat_all_the_time(make_app):
+    """С двумя позициями чтение шло 5–9 с — перечитывания стопов раз в 2 с занимали весь цикл."""
+    unread = Reading(True, (Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8),), 1, tpsl_unread=True)
+    app = make_app(unread)
+    feed(app, [("a", 1000.0), ("a", 1000.5)])
+    n = len(app.reader.calls)
+    app.ocr_dur = 6.0
+    feed(app, [("a", 1000.5 + i * 0.5) for i in range(1, 21)])   # 10 с
+    assert len(app.reader.calls) - n <= 1

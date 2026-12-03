@@ -360,3 +360,16 @@ def test_size_vote_thousands_group_counts_for_panel_value_only():
     assert size_vote_value("0.100", 0.9, 100.0) == 0.1                # «0,100» — не запись тысяч
     assert size_vote_value("5.000", 0.9, 50000.0) == 5.0            # другие цифры — голос не за панель
     assert size_vote_value("50.000", 0.7, 50000.0) is None          # низкая уверенность
+
+
+def test_reread_only_the_tpsl_row_of_last_reading(reader):
+    """Перечитывание одной строки TP/SL по прямоугольнику из последнего полного чтения даёт те же стопы."""
+    from dataclasses import replace
+    f = cv2.imread(os.path.join(FX, "kick_short005_sl54650_read_as_54450.jpg"))
+    full = reader.read(f)
+    assert full.ok and len(reader.tpsl_rects) == 1
+    last = replace(full, positions=tuple(replace(p, tp=None, sl=None, tpsl_known=False) for p in full.positions),
+                   tpsl_unread=True)
+    rr = reader.reread_tpsl(f, last)
+    assert rr.ok and rr.positions[0].sl == 54650.0 and rr.positions[0].tp == 52950.0 and rr.balance is None
+    assert reader.reread_tpsl(f, full) is None                   # перечитывать нечего — нужно полное чтение
