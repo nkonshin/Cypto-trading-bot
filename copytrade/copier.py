@@ -18,6 +18,10 @@
   Добавка: его добавка × текущий k. Сокращение: наш объём уменьшается в той же доле, что у него.
 - Если наша позиция разошлась с ожидаемой (сработал наш стоп, ручное вмешательство), она «отцеплена»:
   бот её больше не трогает, пока Раст её не закроет; тогда снимает с учёта, ничего не закрывая.
+- Ликвидация копии (изолированная маржа) — всегда дальше её стопа (copytrade.margin, 04.12): плечо при входе
+  считается от стопа Раста; стоп сдвинули за ликвидацию — бот доливает маржу; копия без стопа дольше 2 мин —
+  аварийный SL (убыток ≤ 15% капитала). Предохранитель App (просадка) ставит blocked: новые копии и доливки
+  автоматом не открываются, открытые ведутся как обычно.
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Optional
 
+from copytrade import margin as mg
 from copytrade.exchange import PartialStops
 from copytrade.model import Event, Msg, Pos
 from copytrade.sizing import fit_margin, floor_step
@@ -47,6 +52,7 @@ class SymState:
     sl: Optional[float] = None
     no_add: bool = False           # доливки Раста по этой копии не повторяем (сокращения и закрытие — да)
     sl_tighten: bool = False       # SL только подтягиваем к цене: отодвинул или убрал Раст — наш остаётся
+    emergency: bool = False        # sl — аварийный стоп бота (у Раста стопа не было), не его
 
 
 @dataclass
@@ -131,6 +137,8 @@ NO_STOP_YET = ("⚠️ {} — копия пока БЕЗ СТОПА: {why}. По
                "сразу — /copy_sl <цена>.")
 LEV_TTL = 600          # с; плечо на (монету, сторону) не переставляем чаще — вдруг Никита менял его руками
 NAKED_AFTER = 120      # с; копия без стоп-ордеров дольше — громкое предупреждение (один раз, пока стопов нет)
+EMERGENCY_AFTER = 120  # с; копия без SL дольше — аварийный стоп бота (copytrade.margin.emergency_sl)
+GUARD_WARN_EVERY = 600  # с; не смог долить маржу — повторное предупреждение по той же копии не чаще
 
 
 def no_stop_reason(p: Optional[Pos]) -> str:
@@ -151,6 +159,9 @@ class Copier:
         self.syms: dict = {}           # (symbol, side) -> SymState (только наши копии)
         self.offers: dict = {}         # id -> Offer
         self._naked: dict = {}         # (symbol, side) -> с какого момента копия без стоп-ордеров; None — уже предупредил
+        self._nosl: dict = {}          # (symbol, side) -> с какого момента у копии нет SL (для аварийного стопа)
+        self._guard_warned: dict = {}  # (symbol, side) -> когда предупреждал, что долить маржу не смог
+        self.blocked: Optional[str] = None   # предохранитель: почему автомат не открывает новые копии и не доливает
 
     def _tag(self) -> str:
         return {"paper": "[тест] ", "demo": "[демо] "}.get(self.ex.name, "")
@@ -190,7 +201,7 @@ class Copier:
         """Наши копии — для сохранения на диск: после перезапуска бот должен помнить, что открывал он."""
         return {key_str(k): {"side": st.side, "expected": st.expected, "detached": st.detached,
                              "stop_ids": list(st.stop_ids), "his_size": st.his_size, "tp": st.tp, "sl": st.sl,
-                             "no_add": st.no_add, "sl_tighten": st.sl_tighten}
+                             "no_add": st.no_add, "sl_tighten": st.sl_tighten, "emergency": st.emergency}
                 for k, st in self.syms.items()}
 
     def restore(self, data: dict) -> None:
@@ -201,7 +212,7 @@ class Copier:
             self.syms[(raw, side)] = SymState(side, float(v.get("expected", 0)), bool(v.get("detached")),
                                               list(v.get("stop_ids") or []), float(v.get("his_size") or 0),
                                               v.get("tp"), v.get("sl"), bool(v.get("no_add")),
-                                              bool(v.get("sl_tighten")))
+                                              bool(v.get("sl_tighten")), bool(v.get("emergency")))
 
     def set_guard(self, key: tuple, no_add: Optional[bool] = None, sl_tighten: Optional[bool] = None) -> list:
         """Защита конкретной копии: не доливать за Растом / SL только подтягивать."""
@@ -237,7 +248,7 @@ class Copier:
             # новый SL → снять старые → TP заново (вторую тейк-лимитку при живой первой BingX не берёт)
             st.stop_ids = await self.ex.replace_stops(info.symbol, st.side, st.expected, st.tp, sl, st.stop_ids,
                                                       old_tp=st.tp)
-            st.sl, st.sl_tighten = sl, True
+            st.sl, st.sl_tighten, st.emergency = sl, True, False
         except PartialStops as e:
             st.stop_ids, st.sl, st.sl_tighten, tp_was = e.ids, sl, True, st.tp
             st.tp = None
@@ -247,7 +258,7 @@ class Copier:
             return [self._m(f"ОШИБКА при установке SL {kname(key)}: {e}")]
         return [self._m(f"🛡 SL {kname(key)} → {fmt(sl)} на весь объём {fmt(st.expected)} (TP {fmt(st.tp)}). "
                         f"Дальше только подтягиваю: Раст подвинет стоп ближе к цене — подвину, "
-                        f"отодвинет или уберёт — останется {fmt(sl)}.")]
+                        f"отодвинет или уберёт — останется {fmt(sl)}.")] + await self._guard(key)
 
     # ---------- предложения ----------
     def _offer(self, kind: str, key: tuple, text: str, yes="Делаем", no="Не делаем", keep: Optional[str] = None,
@@ -438,7 +449,7 @@ class Copier:
             return "объём посчитаю в момент нажатия"
         amt = floor_step(p.size * k, self._step(p.symbol))
         px = px or p.mark or p.avg
-        lev = min(p.leverage or self.default_leverage, self.max_leverage)
+        lev = self._lev(p, px)
         margin = (", маржа ~$" + f"{amt * px / lev:,.0f}".replace(",", " ") + f" при {lev}x") if px else ""
         return f"у тебя будет {p.side.upper()} {qty(p.symbol, amt, px)}{margin} (k={k:.3f})"
 
@@ -502,7 +513,7 @@ class Copier:
             self._drop_offers(key)
             if ev.kind == "tpsl":
                 return await self._tpsl(b)
-            return await self._sync(key, b, k)
+            return await self._sync(key, b, k, grow=not self.blocked)
         # подтверждение
         if ev.kind == "open":
             note = "" if self.is_auto(s) else "\nЭто не BTC — только по подтверждению."
@@ -575,7 +586,8 @@ class Copier:
         return msgs
 
     # ---------- синхронизация с его текущей позицией ----------
-    async def _sync(self, key: tuple, his: Optional[Pos], k: Optional[float]) -> list:
+    async def _sync(self, key: tuple, his: Optional[Pos], k: Optional[float], grow: bool = True) -> list:
+        """grow=False — предохранитель: новую копию не открывать и не доливать (сокращения, закрытие, стопы — да)."""
         st = self.syms.get(key)
         if st is not None and st.detached:
             if his is None:
@@ -586,13 +598,20 @@ class Copier:
                 return [self._m(f"У Раста уже нет {kname(key)}, а у тебя копии нет — делать нечего.")]
             return await self._close(key)
         if st is None:
+            if not grow:
+                return [self._m(f"⛔ Раст: {desc(his)}\n→ не копирую: {self.blocked}")]
             return await self._open(his, k)
         info = self.ex.market(key[0])
         drift = await self._check_drift(key, info)
         if drift:
             return [] if drift == "detached" else [self._m(drift)]
         msgs = []
-        if his.size > st.his_size * 1.0001 and st.no_add:
+        if his.size > st.his_size * 1.0001 and not grow:
+            msgs.append(self._m(f"Раст добавил {kname(key)}: {fmt(st.his_size)} → {fmt(his.size)}\n"
+                                f"→ не доливаю: {self.blocked}. У тебя остаётся "
+                                f"{qty(key[0], st.expected, his.mark or his.avg)}"))
+            st.his_size = his.size
+        elif his.size > st.his_size * 1.0001 and st.no_add:
             msgs.append(self._m(f"Раст добавил {kname(key)}: {fmt(st.his_size)} → {fmt(his.size)}\n"
                                 f"→ не доливаю (для этой позиции доливки выключены), у тебя остаётся "
                                 f"{qty(key[0], st.expected, his.mark or his.avg)}"))
@@ -614,7 +633,7 @@ class Copier:
             return [self._m(f"{his}\n→ монеты нет на BingX, пропускаю.")]
         if not k or k <= 0:
             return [self._m(f"{his}\n→ не знаю его баланс, не могу посчитать пропорцию. Пропускаю.")]
-        lev = min(p.leverage or self.default_leverage, info.max_leverage, self.max_leverage)
+        cap = min(p.leverage or self.default_leverage, info.max_leverage, self.max_leverage)
         amount = floor_step(p.size * k, info.step)
         if amount < info.min_amount:
             return [self._m(f"{his}\n→ объём {fmt(p.size * k)} (k={k:.3f}) меньше минимального лота "
@@ -627,6 +646,7 @@ class Copier:
             if own > 0:
                 return [self._m(f"{his}\n→ у тебя уже есть своя позиция {(own_side or '').upper()} {p.symbol} "
                                 f"{fmt(own)}. Копию не открываю, чтобы не смешать с твоей.")]
+            lev = self._lev(p, px, cap)
             amount, cut = fit_margin(amount, px, lev, free, info.step, self.margin_frac)
             if amount < info.min_amount:
                 return [self._m(f"{his}\n→ не хватает маржи (свободно {fmt(free)} USDT), пропускаю.")]
@@ -639,8 +659,9 @@ class Copier:
         self.syms[(p.symbol, p.side)] = SymState(p.side, amount, his_size=p.size)
         note = " (ужал под маржу)" if cut else ""
         margin = f"{amount * fill / lev:,.0f}".replace(",", " ")
+        why_lev = f" — по стопу {fmt(p.sl)}, у Раста {p.leverage}x" if p.leverage and lev < cap else ""
         msgs = [self._m(f"{his}\n→ открыл {p.side.upper()} {qty(p.symbol, amount, fill)} по ~{fmt(fill)} "
-                        f"(k={k:.3f}, {lev}x), маржа ~${margin}{note}")]
+                        f"(k={k:.3f}, {lev}x{why_lev}), маржа ~${margin}{note}")]
         if p.tpsl_known and (p.tp or p.sl):
             msgs += await self._tpsl(p, fresh=True)          # только что открыли — сверка с биржей не нужна
         else:
@@ -733,6 +754,116 @@ class Copier:
             msgs += await self._tpsl(his, quiet=True, force=True)
         return msgs
 
+    # ---------- ликвидация против стопа ----------
+    def _lev(self, p: Pos, px: Optional[float], cap: Optional[int] = None) -> int:
+        """Плечо копии: его плечо (≤ потолков), но не больше, чем позволяет его стоп: ликвидация копии должна
+        лечь заметно дальше SL (03.12 копию STRK ликвидировало раньше стопа)."""
+        if cap is None:
+            info = self.ex.market(p.symbol)
+            cap = min(p.leverage or self.default_leverage, info.max_leverage if info else 125, self.max_leverage)
+        if p.tpsl_known and p.sl and px:
+            return mg.lev_for_sl(p.side, px, p.sl, cap)
+        return cap
+
+    async def _margin_info(self, key: tuple) -> Optional[dict]:
+        info = self.ex.market(key[0])
+        getter = getattr(self.ex, "margin_info", None)
+        if info is None or getter is None:
+            return None
+        return await getter(info.symbol, key[1])
+
+    async def _guard(self, key: tuple) -> list:
+        """Ликвидация копии ближе её SL (с запасом) — долить изолированную маржу. Не хватает свободных — долить
+        сколько можно и предупредить (не чаще раза в GUARD_WARN_EVERY по копии)."""
+        st, info = self.syms.get(key), self.ex.market(key[0])
+        if not self.managed(key) or info is None or not st.sl or st.expected <= 0:
+            return []
+        try:
+            mi = await self._margin_info(key)
+            if not mi or not mi.get("isolated") or not mi.get("liq") or not mi.get("margin") or not mi.get("entry"):
+                return []
+            add = mg.topup(st.side, mi["qty"], mi["entry"], mi["margin"], mi["liq"], st.sl)
+            if add <= 0:
+                self._guard_warned.pop(key, None)
+                return []
+            _, free = await self.ex.balance()
+            amount = min(add, int(max(0.0, free) * 0.95 * 100) / 100)
+            warned = self._guard_warned.get(key)
+            if amount < 0.01:
+                if warned and time.time() - warned < GUARD_WARN_EVERY:
+                    return []
+                self._guard_warned[key] = time.time()
+                return [self._m(f"🚨 {kname(key)}: ликвидация копии {fmt(mi['liq'])} ближе её стопа {fmt(st.sl)}, "
+                                f"а свободных средств нет — долить маржу не могу. Освободи баланс или закрой копию: "
+                                f"/copy_close.")]
+            await self.ex.add_margin(info.symbol, st.side, amount)
+            after = await self._margin_info(key) or {}
+        except Exception as e:
+            log.exception("guard %s", key)
+            warned = self._guard_warned.get(key)
+            if warned and time.time() - warned < GUARD_WARN_EVERY:
+                return []
+            self._guard_warned[key] = time.time()
+            return [self._m(f"⚠️ {kname(key)}: не смог проверить/долить маржу копии ({e}). Проверь ликвидацию "
+                            f"против стопа {fmt(st.sl)} сам.")]
+        short = f" Нужно было ${add:.2f}, свободно было только на ${amount:.2f} — следи за ней." if amount < add else ""
+        if short:
+            self._guard_warned[key] = time.time()
+        return [self._m(f"🛡 {kname(key)}: ликвидация копии была {fmt(mi['liq'])} — слишком близко к стопу "
+                        f"{fmt(st.sl)}. Долил ${amount:.2f} маржи, ликвидация теперь {fmt(after.get('liq'))}.{short}")]
+
+    async def guard_all(self) -> list:
+        """Периодическая сверка всех копий со стопами (фандинг съедает маржу, ручные правки и т.п.)."""
+        out = []
+        for key in list(self.syms):
+            if self.managed(key) and self.syms[key].sl:
+                out += await self._guard(key)
+        return out
+
+    async def emergency_stops(self, rast: dict, now: float, equity: Optional[float],
+                              after: float = EMERGENCY_AFTER) -> list:
+        """Копия без SL дольше after секунд (у Раста стопа нет или строка не читается) — аварийный SL бота:
+        убыток не больше 15% капитала и не дальше 60% пути до ликвидации. Появится SL Раста — встанет его."""
+        out = []
+        for key in [k for k in self._nosl if k not in self.syms]:
+            del self._nosl[key]
+        for key, st in list(self.syms.items()):
+            if not self.managed(key) or st.expected <= 0 or st.sl:
+                self._nosl.pop(key, None)
+                continue
+            since = self._nosl.setdefault(key, now)
+            if now - since < after or not equity:
+                continue
+            info = self.ex.market(key[0])
+            if info is None:
+                continue
+            try:
+                mi = await self._margin_info(key) or {}
+                px = await self.ex.price(info.symbol)
+                entry = mi.get("entry") or px
+                sl = mg.emergency_sl(st.side, st.expected, entry, equity, mi.get("liq"), px)
+                if not sl:
+                    continue
+                sl = float(f"{sl:.5g}")                   # 5 значащих: биржа округлит до своего шага сама
+                st.stop_ids = await self.ex.replace_stops(info.symbol, st.side, st.expected, st.tp, sl, st.stop_ids,
+                                                          old_tp=st.tp)
+                st.sl, st.emergency = sl, True
+            except PartialStops as e:
+                st.stop_ids, st.sl, st.emergency, st.tp = e.ids, sl, True, None
+            except Exception as e:
+                log.exception("emergency %s", key)
+                self._nosl[key] = now          # повторю через after секунд
+                out.append(self._m(f"🚨 {kname(key)}: у копии нет стопа и аварийный стоп не встал ({e}). "
+                                   f"Поставь сам: /copy_sl <цена>."))
+                continue
+            loss = abs(sl - entry) * st.expected
+            out.append(self._m(f"🚨 {kname(key)}: у копии нет стопа уже {int(now - since) // 60 or 1} мин — "
+                               f"{no_stop_reason(rast.get(key))}. Поставил аварийный SL {fmt(sl)}: убыток не больше "
+                               f"~${loss:,.0f} (≤15% капитала). Поставит Раст свой стоп — переставлю на его."
+                               .replace(",", " ")))
+            out += await self._guard(key)
+        return out
+
     async def _prepare(self, sym: str, lev: int, side: str) -> None:
         """Плечо ставится раз в LEV_TTL на (монету, сторону): при скальпе это минус 2–3 запроса на каждый вход."""
         key = (sym, side)
@@ -750,6 +881,8 @@ class Copier:
             return []
         tp, sl = (p.tp, p.sl) if p.tpsl_known else (st.tp, st.sl)
         note = ""
+        if sl is None and st.emergency and st.sl:      # у Раста стопа так и нет — аварийный стоп бота остаётся
+            sl = st.sl
         if st.sl_tighten and st.sl and (sl is None or (sl < st.sl if st.side == "long" else sl > st.sl)):
             note = (f"{'Раст убрал SL' if sl is None else f'SL Раста — {fmt(sl)}'}, твой SL оставляю "
                     f"на {fmt(st.sl)} (стоп только подтягиваю).")
@@ -763,6 +896,8 @@ class Copier:
             # новый SL → снять старые → новый TP (стоп есть всё время, тейки-лимитки не конфликтуют)
             st.stop_ids = await self.ex.replace_stops(info.symbol, st.side, st.expected, tp, sl, st.stop_ids,
                                                       old_tp=st.tp)
+            if sl != st.sl:
+                st.emergency = False
             st.tp, st.sl = tp, sl
         except PartialStops as e:
             log.warning("tpsl %s: %s", key, e)
@@ -772,7 +907,8 @@ class Copier:
         except Exception as e:
             log.exception("tpsl %s", key)
             return [self._m(f"ОШИБКА при выставлении TP/SL {kname(key)}: {e}")]
+        guard = await self._guard(key)
         if quiet:
-            return []
+            return guard
         return [self._m(f"TP/SL {kname(key)} → TP {fmt(tp)} / SL {fmt(sl)} на весь объём {fmt(st.expected)}"
-                        + (f"\n{note}" if note else ""))]
+                        + (f"\n{note}" if note else ""))] + guard

@@ -42,6 +42,11 @@ UNREAD_FAST, UNREAD_SLOW = 120.0, 5.0
 HIS_BALANCE_MAX_AGE = 15 * 60
 EQUITY_EVERY, EQUITY_FRESH = 15, 30   # наш баланс BingX — в фоне раз в 15 с; в момент сделки годен, если моложе 30 с
 ALERT_AFTER = 180
+# Предохранитель (04.12, ночь в полном автомате): капитал BingX (с плавающим PnL, вся учётка) упал на BREAKER_DD от
+# уровня на момент включения автомата — новые копии и доливки автоматом больше не открываются; открытые копии
+# ведутся как обычно (закрытие за Растом, стопы, маржа). Сброс — выключить и включить автомат.
+BREAKER_DD = 0.25
+RISK_FILE = "risk.json"
 BLIND_REMIND = 30 * 60        # панель не видна, а стрим идёт — напоминать каждые 30 мин (02.12 бот молча слеп двое суток)
 PAUSE_REMIND_EVERY = 3 * 3600
 MODE_NAMES = {"off": "выключено (только смотрю)", "notify": "уведомления без сделок",
@@ -124,8 +129,10 @@ class App:
         self.last_ocr = 0.0
         self.last_balance = 0.0
         self.his_balance = None
-        self.our_equity = None
+        self.our_equity = None             # наш баланс BingX без плавающего PnL — для k
+        self.acct_equity = None            # капитал BingX с плавающим PnL — для предохранителя
         self.equity_at = 0.0
+        self.risk = shared._read(RISK_FILE) or {}      # {base, t, tripped, reason}
         self.prices: dict = {}             # монета -> цена BingX (для PnL Раста в /copy)
         self.exch_pos: dict = {}           # (монета, сторона) -> позиция на бирже: вход, PnL (для статуса)
         self.latest, self.latest_t = None, 0.0     # последний кадр со стрима (для «📸 Кадр»)
@@ -150,7 +157,9 @@ class App:
 
     # ---------- пропорция ----------
     async def k_now(self) -> Optional[float]:
-        """Наш баланс / его баланс × множитель — в момент сделки."""
+        """Наш баланс / его баланс × множитель — в момент сделки. Оба без плавающего PnL (04.12): его Assets Value
+        включает PnL открытых позиций — k падал, пока его сделка в плюсе (0.82 → 0.72 за 35 с), а наш ccxt «total»
+        терял плавающую прибыль ручных позиций Никиты."""
         if not self.his_balance or time.time() - self.last_balance > HIS_BALANCE_MAX_AGE:
             return None
         if self.our_equity and time.time() - self.equity_at < EQUITY_FRESH:
@@ -166,6 +175,16 @@ class App:
             return None
         self.our_equity = ours
         return ours / self.his_balance * float(self.settings["mult"])
+
+    def his_base(self, reading) -> float:
+        """Его Assets Value минус плавающий PnL видимых позиций (по mark с панели, нет — по цене BingX)."""
+        floating = 0.0
+        for p in reading.positions:
+            px = p.mark or self.prices.get(p.symbol)
+            if px and p.avg and p.size:
+                floating += (px - p.avg) * p.size * (1 if p.side == "long" else -1)
+        base = reading.balance - floating
+        return base if base > 0 else reading.balance
 
     def rast_now(self) -> dict:
         return dict(self.tracker.confirmed or {})
@@ -201,6 +220,7 @@ class App:
                 self.copier = Copier(self.adapter, int(self.settings["default_leverage"]),
                                      max_leverage=int(self.settings["max_leverage"]),
                                      auto_symbols=self.settings["auto_symbols"])
+                self.copier.blocked = self.risk.get("reason") if self.risk.get("tripped") else None
         except Exception as e:
             log.exception("set_mode")
             if self.adapter is not None:
@@ -220,7 +240,8 @@ class App:
             self.mode = None
         prev, self.mode = self.mode, mode
         self.load_copies()
-        auto = "автомат по BTC" if self.settings.get("auto") else "каждое действие с подтверждением"
+        auto = (f"автомат: {shared.auto_label(self.settings.get('auto_symbols'))}" if self.settings.get("auto")
+                else "каждое действие с подтверждением")
         await self.tg.send(f"Режим копирования: {MODE_NAMES[mode]}, {auto}. Множитель {self.settings['mult']}"
                            + ("" if prev is None else f" (было: {prev})"))
         if self.copier and self.tracker.confirmed is not None and not is_paused(self.settings):
@@ -318,7 +339,7 @@ class App:
         self.last_ocr, self.read_t = now, now
         self.detector.remember(frame)
         if reading.balance:
-            self.his_balance, self.last_balance = reading.balance, now
+            self.his_balance, self.last_balance = self.his_base(reading), now
         if reading.ok and reading.tpsl_unread:
             self.unread_since = self.unread_since or now
         elif reading.ok:
@@ -406,6 +427,8 @@ class App:
                                                       auto=bool(self.settings.get("auto"))))
         # включили автомат — сразу сверка: что у Раста, что у тебя (свою позицию можно взять в копию кнопкой)
         auto = bool(s.get("auto"))
+        if auto and not self.was_auto:
+            await self.reset_breaker()
         if auto and not self.was_auto and not mode_changed and not paused and self.copier \
                 and self.tracker.confirmed is not None:
             await self._send(await self.copier.resync(self.rast_now(), await self.k_now(),
@@ -503,10 +526,69 @@ class App:
     async def refresh_equity(self) -> None:
         try:
             if self.adapter is not None:
-                self.our_equity = (await self.adapter.balance())[0]
+                acct = getattr(self.adapter, "account", None)
+                if acct is not None:
+                    a = await acct()
+                    self.our_equity, self.acct_equity = a["wallet"], a["equity"]
+                else:
+                    self.our_equity = self.acct_equity = (await self.adapter.balance())[0]
                 self.equity_at = time.time()
         except Exception as e:
             log.warning("balance: %r", e)
+            return
+        await self.check_breaker()
+
+    # ---------- предохранитель ----------
+    def _save_risk(self) -> None:
+        shared._write(RISK_FILE, self.risk)
+
+    async def reset_breaker(self) -> None:
+        """Включили автомат — новая точка отсчёта просадки, предохранитель снят."""
+        if self.acct_equity is None:
+            await self.refresh_equity_quiet()
+        was = self.risk.get("tripped")
+        self.risk = {"base": self.acct_equity, "t": time.time(), "tripped": False}
+        self._save_risk()
+        if self.copier:
+            self.copier.blocked = None
+        if self.acct_equity:
+            floor = self.acct_equity * (1 - BREAKER_DD)
+            await self.tg.send(("🛡 Предохранитель снят. " if was else "🛡 ")
+                               + f"Капитал сейчас ${self.acct_equity:,.2f}. Если упадёт ниже ${floor:,.2f} "
+                                 f"(−{BREAKER_DD:.0%}), автомат перестанет открывать новые копии и доливать; "
+                                 f"открытые буду вести дальше.".replace(",", " "))
+
+    async def refresh_equity_quiet(self) -> None:
+        try:
+            acct = getattr(self.adapter, "account", None) if self.adapter else None
+            if acct is not None:
+                a = await acct()
+                self.our_equity, self.acct_equity, self.equity_at = a["wallet"], a["equity"], time.time()
+        except Exception as e:
+            log.warning("balance: %r", e)
+
+    async def check_breaker(self) -> None:
+        eq = self.acct_equity
+        if not eq or self.mode not in ("live", "demo") or not self.settings.get("auto"):
+            return
+        if not self.risk.get("base"):
+            self.risk = {"base": eq, "t": time.time(), "tripped": False}
+            self._save_risk()
+            return
+        base = float(self.risk["base"])
+        dd = 1 - eq / base
+        if dd >= BREAKER_DD and not self.risk.get("tripped"):
+            reason = (f"сработал предохранитель — капитал ${eq:,.2f}, при включении автомата был ${base:,.2f} "
+                      f"(−{dd:.0%})").replace(",", " ")
+            self.risk.update(tripped=True, reason=reason, at=time.time())
+            self._save_risk()
+            if self.copier:
+                self.copier.blocked = reason
+            log.warning("предохранитель: %s", reason)
+            await self.tg.send(f"⛔ Предохранитель: капитал ${eq:,.2f}, при включении автомата было ${base:,.2f} "
+                               f"(−{dd:.0%}). Новые сделки Раста автоматом больше не копирую и не доливаю. "
+                               f"Открытые копии веду дальше: закрою вместе с Растом, стопы на месте. "
+                               f"Снять — выключи и включи автомат в /copy.".replace(",", " "))
 
     async def refresh_prices(self) -> None:
         if self.adapter is None:
@@ -556,10 +638,14 @@ class App:
             await self.refresh_prices()
             await self.refresh_exchange()
             if self.copier:
+                await self._send(await self.copier.guard_all())
                 await self._send(self.copier.naked_alerts(self.rast_for_alerts(), time.time()))
             for _ in range(20):
                 if time.time() - self.equity_at > EQUITY_EVERY:
                     await self.refresh_equity()
+                if self.copier and not is_paused(self.settings):
+                    await self._send(await self.copier.emergency_stops(self.rast_for_alerts(), time.time(),
+                                                                       self.acct_equity))
                 if any(p.symbol not in self.prices for p in (self.tracker.confirmed or {}).values()):
                     await self.refresh_prices()          # новая монета у Раста — цена для PnL сразу, не через минуту
                 self.write_status()
@@ -596,7 +682,10 @@ class App:
             "lag": getattr(self.source, "lag", None),
             "started": self.started, "last_frame": self.latest_t, "last_ocr": self.last_ocr,
             "last_ok": t.last_ok, "last_balance": self.last_balance,
-            "our_equity": self.our_equity, "paused_until": self.settings.get("paused_until") or 0,
+            "our_equity": self.our_equity, "acct_equity": self.acct_equity,
+            "risk": {**self.risk, "floor": (float(self.risk["base"]) * (1 - BREAKER_DD)
+                                            if self.risk.get("base") else None)},
+            "paused_until": self.settings.get("paused_until") or 0,
             "offers": len(self.copier.offers) if self.copier else 0,
             "events": list(self.events)[-8:], "pid": os.getpid(),
         })

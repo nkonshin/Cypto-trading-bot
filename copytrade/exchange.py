@@ -106,6 +106,16 @@ class PaperAdapter:
         used = 0.0
         return self.equity, self.equity - used
 
+    async def account(self) -> dict:
+        return {"wallet": self.equity, "equity": self.equity, "free": self.equity}
+
+    async def margin_info(self, sym: str, side: str) -> Optional[dict]:
+        """Бумажный счёт маржу и ликвидацию не моделирует."""
+        return None
+
+    async def add_margin(self, sym: str, side: str, amount: float) -> None:
+        self.orders.append(("add_margin", sym, side, amount))
+
     async def prepare(self, sym: str, leverage: int, side: Optional[str] = None) -> None:
         self.orders.append(("prepare", sym, leverage))
 
@@ -214,10 +224,38 @@ class CcxtAdapter:
                             "leverage": float(lev) if lev else None})
         return out
 
+    async def account(self) -> dict:
+        """Счёт BingX: wallet — баланс без плавающего PnL, equity — с ним, free — доступно под новую маржу.
+        ccxt «total» здесь не годится: это free + used, т.е. без плавающей прибыли, но за вычетом плавающих
+        убытков (04.12: 288 при equity 358.7) — пропорция копий зависела от ручных позиций Никиты."""
+        r = await self.ex.swapV2PrivateGetUserBalance()
+        b = (r.get("data") or {}).get("balance") or {}
+        f = lambda k: float(b.get(k) or 0)
+        return {"wallet": f("balance"), "equity": f("equity"), "free": f("availableMargin")}
+
     async def balance(self):
-        b = await self.ex.fetch_balance()
-        cur = b.get(self.currency, {})
-        return float(cur.get("total") or 0), float(cur.get("free") or 0)
+        """(баланс без плавающего PnL, доступно)."""
+        a = await self.account()
+        return a["wallet"], a["free"]
+
+    async def margin_info(self, sym: str, side: str) -> Optional[dict]:
+        """Позиция этой стороны: {qty, entry, margin (текущая, с доливами), liq, isolated, lev} или None.
+        ccxt ликвидацию BingX не разбирает — берём из сырого ответа."""
+        for p in await self.ex.fetch_positions([sym]):
+            i = p.get("info") or {}
+            amt = abs(float(i.get("positionAmt") or 0))
+            ps = (i.get("positionSide") or "").lower()
+            pside = ps if ps in ("long", "short") else p.get("side")
+            if amt <= 0 or (side and pside != side):
+                continue
+            num = lambda k: float(i[k]) if i.get(k) not in (None, "") and float(i[k]) != 0 else None
+            return {"qty": amt, "entry": num("avgPrice"), "margin": num("margin"), "liq": num("liquidationPrice"),
+                    "isolated": i.get("isolated") in (True, "true", "True"), "lev": num("leverage")}
+        return None
+
+    async def add_margin(self, sym: str, side: str, amount: float) -> None:
+        """Долить изолированную маржу позиции (демо 04.12: +5 USDT сдвинули ликвидацию шорта 0.03756 → 0.04005)."""
+        await self.ex.add_margin(sym, round(amount, 2), {"positionSide": side.upper() if self.hedged else "BOTH"})
 
     def _p(self, extra: dict) -> dict:
         return {**extra, "hedged": True} if self.hedged else extra
