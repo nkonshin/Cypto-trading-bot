@@ -26,7 +26,7 @@ services:
     volumes:
       - copier-data:/app/copier_data
     mem_limit: 900m
-    cpus: 0.8
+    cpus: 1.0                 # 03.12: 5 кадр/с + OCR; VPS — одно ядро, бот без Paper Trader почти не грузит
     logging:
       driver: json-file
       options:

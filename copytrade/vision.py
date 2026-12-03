@@ -77,6 +77,7 @@ _KICK_SCALE = {"s": 1.38, "fail_at": 0.0}   # последний найденн�
 # Масштаб панели при зуме браузера 100% (02.12) и другие шаги зума. Уточнённый масштаб «дрожит» на ±0.3%, а
 # OCR от этого ломается (1.3825 вместо 1.38 — «средняя цена не прочитана»), поэтому он притягивается к сетке.
 KICK_ZOOMS = tuple(round(1.255 * z, 4) for z in (0.8, 0.9, 1.0, 1.1, 1.25))
+KICK_USED_W = 800                           # правее (raw px) — уже графики: поиск якоря до 760, баланс до 395
 RESCAN_EVERY = 20.0                         # панели нет ни в каком масштабе — полный перебор не чаще раза в 20 с
 
 
@@ -104,8 +105,18 @@ def _match(gray: np.ndarray, tpl: np.ndarray):
     return score, loc
 
 
+_SCALED: dict = {}
+
+
 def _scaled(tpl: np.ndarray, k: float) -> np.ndarray:
-    return cv2.resize(tpl, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    key = (id(tpl), round(float(k), 5))
+    out = _SCALED.get(key)
+    if out is None:
+        out = cv2.resize(tpl, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+        if len(_SCALED) > 400:
+            _SCALED.clear()
+        _SCALED[key] = out
+    return out
 
 
 def kick_scale(full: np.ndarray, now: Optional[float] = None) -> Optional[float]:
@@ -161,7 +172,9 @@ def geometry(raw: np.ndarray) -> Geo:
     full = to_ref(raw, L)
     found = kick_scale(full)
     k = found or _KICK_SCALE["s"]
-    f = cv2.resize(full, None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
+    # всё, что читается на Kick (панель, баланс), — в левых KICK_USED_W px: сжимаем только их (при 5 кадр/с
+    # сжатие всего кадра съедало ~20 мс на каждый кадр детектора изменений)
+    f = cv2.resize(full[:, :KICK_USED_W], None, fx=1 / k, fy=1 / k, interpolation=cv2.INTER_AREA)
     sc = lambda r: tuple(int(round(v / k)) for v in r)
     panel = None
     if found is not None:
