@@ -2,7 +2,8 @@
 
 Бот пишет настройки в общий том (copier-data/settings.json), копировщик пишет статус (status.json).
 Команды: /copy, /copy_status, /copy_shot, /copy_sl 59600 [long|short] [BTCUSDT], /copy_mult 1.2,
-/copy_mode notify|demo|live|off.
+/copy_mode notify|demo|live|off, /my_sl STRK 0.0361 0.035 [long|short] — правило для СВОЕЙ позиции: цена дошла до
+0.035 → мой SL на 0.0361 (тейк не трогать); /my_sl — список, /my_sl off [STRK] — снять.
 Кнопки уведомлений копировщика (copy:offer:<id>:yes|no) тоже приходят сюда.
 «➕ Войти …» (copy:enter:<монета>:<сторона>) — для позиций Раста без копии: копировщик пришлёт расчёт с кнопками.
 «📸 Кадр» — копировщик пишет последний кадр стрима в copier_data/snapshot.jpg, бот присылает фото.
@@ -286,6 +287,7 @@ class CopyPanel:
         return [CommandHandler("copy", self.cmd_copy), CommandHandler("copy_mult", self.cmd_mult),
                 CommandHandler("copy_mode", self.cmd_mode), CommandHandler("copy_status", self.cmd_status),
                 CommandHandler("copy_shot", self.cmd_shot), CommandHandler("copy_sl", self.cmd_sl),
+                CommandHandler("my_sl", self.cmd_my_sl),
                 CallbackQueryHandler(self.on_callback, pattern=r"^copy:")]
 
     async def cmd_copy(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -364,6 +366,35 @@ class CopyPanel:
         shared.add_command("set_sl", symbol=c["symbol"], side=c["side"], sl=sl)
         await update.message.reply_text(f"Ставлю SL {_f(sl, 1)} на копию {c['side'].upper()} {c['symbol']} "
                                         f"({_f(c.get('amount'))}), подтверждение придёт сообщением.")
+
+    async def cmd_my_sl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """/my_sl STRK 0.0361 0.035 [long|short] — когда цена дойдёт до 0.035, переставить SL СВОЕЙ позиции на 0.0361."""
+        if not self.is_admin(update.effective_user.id):
+            return
+        args = [a.strip() for a in context.args or [] if a.strip()]
+        usage = ("Формат: /my_sl STRK 0.0361 0.035 — когда цена STRK дойдёт до 0.035, переставлю SL твоей позиции "
+                 "на 0.0361 (тейк не трогаю). Если по монете и лонг, и шорт — добавь short или long.\n"
+                 "/my_sl — список правил, /my_sl off STRK — снять.")
+        if not args:
+            shared.add_command("own_sl", action="list")
+            await update.message.reply_text("Запросил список правил — придёт сообщением.")
+            return
+        if args[0].lower() == "off":
+            shared.add_command("own_sl", action="off", symbol=args[1] if len(args) > 1 else None)
+            await update.message.reply_text("Снимаю правило — подтверждение придёт сообщением.")
+            return
+        try:
+            sym = args[0].upper()
+            sl, trigger = (float(a.replace(",", ".")) for a in args[1:3])
+            if sl <= 0 or trigger <= 0 or not sym.isalnum():
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(usage)
+            return
+        side = next((a.lower() for a in args[3:] if a.lower() in ("long", "short")), None)
+        shared.add_command("own_sl", action="add", symbol=sym, sl=sl, trigger=trigger, side=side)
+        await update.message.reply_text(f"Ставлю правило: {sym} — когда цена дойдёт до {trigger:g}, SL твоей позиции "
+                                        f"на {sl:g}. Подтверждение с текущей ценой придёт сообщением.")
 
     async def cmd_mult(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_admin(update.effective_user.id):

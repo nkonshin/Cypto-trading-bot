@@ -260,6 +260,26 @@ class CcxtAdapter:
     def _p(self, extra: dict) -> dict:
         return {**extra, "hedged": True} if self.hedged else extra
 
+    async def move_own_sl(self, sym: str, side: str, sl: float) -> dict:
+        """Своя (ручная) позиция Никиты: новый стоп-маркет на весь объём, затем снять прежние стопы ЭТОЙ стороны.
+        Тейки (TAKE_PROFIT*, лимитки) не трогаем. Только по правилу, которое Никита поставил сам (/my_sl)."""
+        mi = await self.margin_info(sym, side)
+        if not mi or not mi.get("qty"):
+            raise RuntimeError("позиции нет")
+        ps = side.upper() if self.hedged else "BOTH"
+        olds = []
+        for o in await self.ex.fetch_open_orders(sym):
+            i = o.get("info") or {}
+            if i.get("type") in ("STOP_MARKET", "STOP") and (not self.hedged or (i.get("positionSide") or "") == ps):
+                olds.append((o["id"], float(i.get("stopPrice") or 0) or None))
+        close_side = "sell" if side == "long" else "buy"
+        o = await self.ex.create_order(sym, "market", close_side, mi["qty"], None,
+                                       self._p({"stopLossPrice": sl, "reduceOnly": True,
+                                                "workingType": "CONTRACT_PRICE"}))
+        for oid, _ in olds:
+            await self.ex.cancel_order(oid, sym)
+        return {"new": o["id"], "old_stops": [p for _, p in olds if p]}
+
     async def prepare(self, sym: str, leverage: int, side: Optional[str] = None) -> None:
         """Изолированная маржа и плечо. В hedge — только для стороны копии: другую сторону может держать сам Никита."""
         try:

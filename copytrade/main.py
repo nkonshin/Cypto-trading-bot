@@ -19,6 +19,7 @@ from copytrade import shared
 from copytrade.copier import Copier, desc, fmt, his_pnl
 from copytrade.exchange import CcxtAdapter, PaperAdapter
 from copytrade.model import Msg
+from copytrade.own_rules import OwnRules
 from copytrade.tracker import Tracker, _key
 from copytrade.stream import StreamSource
 from copytrade.vision import ChangeDetector, PanelReader
@@ -125,6 +126,7 @@ class App:
         self.mode = None
         self.adapter = None
         self.copier = None
+        self.rules = None                  # правила Никиты для его ручных позиций (/my_sl)
         self.events = deque(maxlen=15)
         self.last_ocr = 0.0
         self.last_balance = 0.0
@@ -221,6 +223,7 @@ class App:
                                      max_leverage=int(self.settings["max_leverage"]),
                                      auto_symbols=self.settings["auto_symbols"])
                 self.copier.blocked = self.risk.get("reason") if self.risk.get("tripped") else None
+                self.rules = OwnRules(self.adapter, is_managed=self.copier.managed)
         except Exception as e:
             log.exception("set_mode")
             if self.adapter is not None:
@@ -453,6 +456,14 @@ class App:
                                                        cmd.get("sl_tighten")))
             elif cmd.get("name") == "set_sl" and self.copier:
                 await self._send(await self.copier.set_sl((cmd.get("symbol"), cmd.get("side")), float(cmd["sl"])))
+            elif cmd.get("name") == "own_sl" and self.rules:
+                if cmd.get("action") == "list":
+                    await self._send([self.rules.describe()])
+                elif cmd.get("action") == "off":
+                    await self._send(self.rules.remove(cmd.get("symbol")))
+                else:
+                    await self._send(await self.rules.add(cmd["symbol"], float(cmd["sl"]), float(cmd["trigger"]),
+                                                          cmd.get("side")))
             elif cmd.get("name") == "close_all" and self.copier:
                 await self._send(await self.copier.close_all() or ["Закрывать нечего: копий нет."])
             elif cmd.get("name") == "enter" and self.copier:
@@ -646,6 +657,8 @@ class App:
                 if self.copier and not is_paused(self.settings):
                     await self._send(await self.copier.emergency_stops(self.rast_for_alerts(), time.time(),
                                                                        self.acct_equity))
+                if self.rules and self.rules.rules and self.mode in ("live", "demo"):
+                    await self._send(await self.rules.check())
                 if any(p.symbol not in self.prices for p in (self.tracker.confirmed or {}).values()):
                     await self.refresh_prices()          # новая монета у Раста — цена для PnL сразу, не через минуту
                 self.write_status()
