@@ -263,3 +263,75 @@ def test_k_uses_wallet_and_his_balance_without_floating_pnl(app):
     assert app.his_base(r) == pytest.approx(482.0077 - 163.5)
     app.his_balance, app.last_balance = app.his_base(r), time.time()
     assert asyncio.run(app.k_now()) == pytest.approx(340.0 / (482.0077 - 163.5) * 0.7)
+
+
+# ---------- поздний вход лимиткой по цене Раста ----------
+def late():
+    """Раст шортанул по 0.04002, а цена уже 0.03900 — на 2.5% хуже для копии."""
+    ad = MarginEx(price=0.03900)
+    return ad, Copier(ad, max_leverage=50, auto_symbols=["*"])
+
+
+def test_late_entry_places_limit_at_his_price_and_sets_stops_when_filled():
+    ad, c = late()
+    key = ("STRKUSDT", "short")
+    msgs = run(c.on_event(Event("open", "STRKUSDT", None, strk(sl=0.0417), side="short"), 0.5))
+    assert "цена ушла" in texts(msgs) and "лимитку SHORT" in texts(msgs) and "по его цене 0.04002" in texts(msgs)
+    assert key not in c.syms and key in c.pending and not ad.pos
+    his = {key: strk(sl=0.0417, tp=0.0333)}
+    assert run(c.poll_pending(his, 0.5)) == []                       # цена не дошла
+    ad.px[STRK] = 0.04010                                            # вернулась к его входу
+    msgs = run(c.poll_pending(his, 0.5))
+    assert "Лимитка на вход исполнилась" in texts(msgs) and key in c.syms and key not in c.pending
+    assert ad.pos[(STRK, "short")]["entry"] == pytest.approx(0.0401)
+    assert ad.stops[STRK]["sl"] == 0.0417 and ad.stops[STRK]["tp"] == 0.0333
+    assert mg.liq_ok("short", 0.0401, liq_of(ad), 0.0417)
+
+
+def test_late_entry_cancelled_when_he_closes_first_or_time_runs_out():
+    ad, c = late()
+    key = ("STRKUSDT", "short")
+    run(c.on_event(Event("open", "STRKUSDT", None, strk(sl=0.0417), side="short"), 0.5))
+    oid = c.pending[key]["oid"]
+    msgs = run(c.on_event(Event("close", "STRKUSDT", strk(sl=0.0417), None, side="short"), None))
+    assert "до исполнения лимитки" in texts(msgs) and "копии нет" in texts(msgs)
+    assert key not in c.pending and key not in c.syms and ad.limits[oid]["status"] == "canceled"
+    # тайм-аут
+    run(c.on_event(Event("open", "STRKUSDT", None, strk(sl=0.0417), side="short"), 0.5))
+    c.pending[key]["until"] = time.time() - 1
+    msgs = run(c.poll_pending({key: strk(sl=0.0417)}, 0.5))
+    assert "не исполнилась за 15 мин" in texts(msgs) and key not in c.pending and not ad.pos
+
+
+def test_late_entry_survives_restart_and_offer_does_not_double_it():
+    ad, c = late()
+    key = ("STRKUSDT", "short")
+    run(c.on_event(Event("open", "STRKUSDT", None, strk(sl=0.0417), side="short"), 0.5))
+    c2 = Copier(ad, max_leverage=50, auto_symbols=["*"])
+    c2.restore(c.dump())
+    assert key in c2.pending and c2.pending[key]["px"] == 0.04002
+    msgs = run(c2._sync(key, strk(sl=0.0417), 0.5))
+    assert "уже стоит лимитка" in texts(msgs) and len([o for o in ad.orders if o[0] == "limit"]) == 1
+    # Раст переставил стопы, пока ждём, — молча; при исполнении встанут его текущие
+    assert run(c2.on_event(Event("tpsl", "STRKUSDT", strk(sl=0.0417), strk(sl=0.0420), side="short"), 0.5)) == []
+    ad.px[STRK] = 0.0401
+    run(c2.poll_pending({key: strk(sl=0.0420)}, 0.5))
+    assert ad.stops[STRK]["sl"] == 0.0420
+
+
+def test_small_gap_enters_by_market():
+    ad = MarginEx(price=0.03990)                                     # 0.3% хуже — по рынку
+    c = Copier(ad, max_leverage=50, auto_symbols=["*"])
+    run(c.on_event(Event("open", "STRKUSDT", None, strk(sl=0.0417), side="short"), 0.5))
+    assert ("STRKUSDT", "short") in c.syms and not c.pending
+
+
+def test_coin_missing_on_bingx_is_reported_without_buttons():
+    """03.12: BZ (нефть в TradFi BitBase) — бот предлагал «Открыть по рынку», а на BingX такой пары нет."""
+    ad = MarginEx()
+    c = Copier(ad, max_leverage=50, auto_symbols=["*"])
+    bz = Pos("BZUSDT", "long", 50.0, 93.76, 163.8, 93.74, 110.0, 91.5, True)
+    msgs = run(c.resync({("BZUSDT", "long"): bz}, 0.5, "Сверка:"))
+    assert all(not m.buttons for m in msgs) and "BZUSDT на BingX нет" in texts(msgs)
+    msgs = run(c.on_event(Event("tpsl", "BZUSDT", bz, bz, side="long"), 0.5))
+    assert all(not m.buttons for m in msgs)

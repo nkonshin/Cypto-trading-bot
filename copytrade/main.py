@@ -657,6 +657,8 @@ class App:
                 if self.copier and not is_paused(self.settings):
                     await self._send(await self.copier.emergency_stops(self.rast_for_alerts(), time.time(),
                                                                        self.acct_equity))
+                if self.copier and self.copier.pending:
+                    await self._send(await self.copier.poll_pending(self.rast_now(), await self.k_now()))
                 if self.rules and self.rules.rules and self.mode in ("live", "demo"):
                     await self._send(await self.rules.check())
                 if any(p.symbol not in self.prices for p in (self.tracker.confirmed or {}).values()):

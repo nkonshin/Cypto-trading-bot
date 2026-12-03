@@ -17,7 +17,14 @@ def make(equity=200.0, price=59000.0):
     ad = PaperAdapter(markets={BTC: MarketInfo(BTC, 0.0001, 0.0001, 125), ETH: MarketInfo(ETH, 0.01, 0.01, 100)},
                       price_fn=lambda s: price if s == BTC else 3000.0, equity=equity)
     ad.name = "live"          # как боевой адаптер: без пометки [тест]
-    return ad, Copier(ad)
+    return ad, no_limit(Copier(ad))
+
+
+def no_limit(c):
+    """Цены в этих тестах условные (вход Раста далеко от «рынка») — поздний вход лимиткой проверяется отдельно
+    (test_safety.py), здесь всегда по рынку."""
+    c.entry_tol = None
+    return c
 
 
 def P(side="short", size=0.2, tp=None, sl=None, known=False, margin=245.5788, sym="BTCUSDT", avg=59571.7):
@@ -293,7 +300,7 @@ def test_hedge_long_and_short_copies_are_independent():
     """Как у Раста 25.11: SHORT 0.4 → сократил до 0.2 и открыл LONG 0.2 по той же монете."""
     ad = PaperAdapter(markets={BTC: MarketInfo(BTC, 0.0001, 0.0001)}, price_fn=lambda s: 58700.0, hedged=True)
     ad.name = "live"
-    c = Copier(ad)
+    c = no_limit(Copier(ad))
     short4 = P(size=0.4, margin=474.1)
     run(c.on_event(Event("open", "BTCUSDT", None, short4), 0.2))
     run(c.on_event(Event("decrease", "BTCUSDT", short4, P(size=0.2, margin=237.0)), None))
@@ -379,7 +386,7 @@ def test_pnl_percent_is_from_initial_margin_like_his_panel():
 def hedge(price=58700.0):
     ad = PaperAdapter(markets={BTC: MarketInfo(BTC, 0.0001, 0.0001)}, price_fn=lambda s: price, hedged=True)
     ad.name = "live"
-    return ad, Copier(ad)
+    return ad, no_limit(Copier(ad))
 
 
 LONG4 = P(side="long", size=0.4, avg=57903.3, margin=463.23)

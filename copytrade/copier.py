@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -66,9 +67,12 @@ class Offer:
 
 
 def fmt(v: Optional[float]) -> str:
+    """Цена/объём для сообщений: от 1 — до 4 знаков после точки; дешёвые монеты — 4 значащие цифры после нулей
+    (STRK 0.04002, а не «0.04»: 04.12 цены входа/лимиток STRK в сообщениях теряли последний знак)."""
     if v is None:
         return "—"
-    return f"{v:,.4f}".rstrip("0").rstrip(".").replace(",", " ")
+    dec = 4 if v == 0 or abs(v) >= 1 else min(12, 3 - math.floor(math.log10(abs(v))) + 1)
+    return f"{v:,.{dec}f}".rstrip("0").rstrip(".").replace(",", " ")
 
 
 def usd(amount: Optional[float], price: Optional[float]) -> str:
@@ -139,6 +143,12 @@ LEV_TTL = 600          # с; плечо на (монету, сторону) не
 NAKED_AFTER = 120      # с; копия без стоп-ордеров дольше — громкое предупреждение (один раз, пока стопов нет)
 EMERGENCY_AFTER = 120  # с; копия без SL дольше — аварийный стоп бота (copytrade.margin.emergency_sl)
 GUARD_WARN_EVERY = 600  # с; не смог долить маржу — повторное предупреждение по той же копии не чаще
+# Поздний вход (04.12: подтверждение через 36 с — вход на 4% хуже Раста): цена хуже его средней больше чем на
+# ENTRY_TOL — не по рынку, а лимиткой по его цене; ждём до ENTRY_WAIT или пока он не закроет. Порог не меньше 1%:
+# лимитка исполняется в основном, когда цена вернулась против Раста (его неудачные сделки), а на быстрых удачных
+# не исполняется — при малом пороге копировали бы в основном убыточные.
+ENTRY_TOL = 0.01
+ENTRY_WAIT = 15 * 60
 
 
 def no_stop_reason(p: Optional[Pos]) -> str:
@@ -162,6 +172,8 @@ class Copier:
         self._nosl: dict = {}          # (symbol, side) -> с какого момента у копии нет SL (для аварийного стопа)
         self._guard_warned: dict = {}  # (symbol, side) -> когда предупреждал, что долить маржу не смог
         self.blocked: Optional[str] = None   # предохранитель: почему автомат не открывает новые копии и не доливает
+        self.pending: dict = {}        # (symbol, side) -> лимитка на вход по цене Раста: {oid, amount, px, until, his_size, lev}
+        self.entry_tol: Optional[float] = ENTRY_TOL   # None — всегда по рынку
 
     def _tag(self) -> str:
         return {"paper": "[тест] ", "demo": "[демо] "}.get(self.ex.name, "")
@@ -199,6 +211,12 @@ class Copier:
     # ---------- сохранение ----------
     def dump(self) -> dict:
         """Наши копии — для сохранения на диск: после перезапуска бот должен помнить, что открывал он."""
+        out = self._dump_syms()
+        if self.pending:
+            out["_pending"] = {key_str(k): v for k, v in self.pending.items()}
+        return out
+
+    def _dump_syms(self) -> dict:
         return {key_str(k): {"side": st.side, "expected": st.expected, "detached": st.detached,
                              "stop_ids": list(st.stop_ids), "his_size": st.his_size, "tp": st.tp, "sl": st.sl,
                              "no_add": st.no_add, "sl_tighten": st.sl_tighten, "emergency": st.emergency}
@@ -206,7 +224,12 @@ class Copier:
 
     def restore(self, data: dict) -> None:
         self.syms = {}
-        for ks, v in (data or {}).items():
+        data = dict(data or {})
+        self.pending = {}
+        for ks, v in (data.pop("_pending", None) or {}).items():
+            raw, _, side = ks.partition(":")
+            self.pending[(raw, side)] = v
+        for ks, v in data.items():
             raw, _, side = ks.partition(":")
             side = side or v.get("side")
             self.syms[(raw, side)] = SymState(side, float(v.get("expected", 0)), bool(v.get("detached")),
@@ -375,6 +398,8 @@ class Copier:
     async def _entry(self, key: tuple, his: Pos, k: Optional[float], head: str, px: Optional[float] = None,
                      show_his: bool = True, ask: str = "Войти по рынку?", yes="Войти", no="Не входить") -> list:
         """Предложение войти в его текущую позицию (с проверкой своих позиций Никиты по монете)."""
+        if self.ex.market(key[0]) is None:            # 03.12: BZ (нефть, TradFi BitBase) — на BingX такой пары нет
+            return [self._m(f"{head}\n{key[0]} на BingX нет — копировать нечем, только сообщаю.")]
         px = px or await self._live_px(his)
         pnl = self._pnl_line(his, px)
         body = head + (f"\nСейчас у него: {desc(his)}" if show_his else "") + (f"\n{pnl}" if pnl else "")
@@ -486,6 +511,10 @@ class Copier:
     async def _on_event(self, ev: Event, k: Optional[float], auto: bool) -> list:
         key = ev.key
         s, a, b = ev.symbol, ev.before, ev.after
+        if key in self.pending and key not in self.syms:
+            if ev.kind == "close":
+                return await self._finish_pending(key, None, k, f"Раст закрыл {kname(key)} до исполнения лимитки")
+            return []                     # TP/SL и объём применю при исполнении (по его позиции на тот момент)
         st = self.syms.get(key)
         if ev.kind == "close" and (st is None or st.detached):
             self._drop_offers(key)
@@ -553,6 +582,10 @@ class Copier:
                 self.syms.pop(key, None)
                 lines.append(f"{kname(key)}: у тебя {fmt(amt)} вместо {fmt(st.expected)} — считаю твоей, не трогаю.")
         for key, p in rast.items():
+            if key in self.pending and key not in self.syms:
+                pd = self.pending[key]
+                lines.append(f"{kname(key)}: жду лимитку на вход по {fmt(pd['px'])}.")
+                continue
             if self.managed(key):
                 st = self.syms[key]
                 lines.append(f"{kname(key)}: копия на месте ({fmt(st.expected)}), продолжаю вести.")
@@ -580,6 +613,8 @@ class Copier:
 
     async def close_all(self) -> list:
         msgs = []
+        for key in list(self.pending):
+            msgs += await self._finish_pending(key, None, None, f"Закрываю копии: снимаю лимитку {kname(key)}")
         for key in list(self.syms):
             if self.managed(key):
                 msgs += await self._close(key, manual=True)
@@ -598,6 +633,10 @@ class Copier:
                 return [self._m(f"У Раста уже нет {kname(key)}, а у тебя копии нет — делать нечего.")]
             return await self._close(key)
         if st is None:
+            if key in self.pending:
+                pd = self.pending[key]
+                return [self._m(f"{kname(key)}: уже стоит лимитка на вход {qty(key[0], pd['amount'], pd['px'])} "
+                                f"по {fmt(pd['px'])} — жду исполнения.")]
             if not grow:
                 return [self._m(f"⛔ Раст: {desc(his)}\n→ не копирую: {self.blocked}")]
             return await self._open(his, k)
@@ -651,6 +690,17 @@ class Copier:
             if amount < info.min_amount:
                 return [self._m(f"{his}\n→ не хватает маржи (свободно {fmt(free)} USDT), пропускаю.")]
             await self._prepare(info.symbol, lev, p.side)
+            worse = -mg.adverse(p.side, p.avg, px) if p.avg else 0.0
+            if self.entry_tol is not None and worse > self.entry_tol and hasattr(self.ex, "limit_order"):
+                oid = await self.ex.limit_order(info.symbol, "buy" if p.side == "long" else "sell", amount, p.avg,
+                                                p.side)
+                key = (p.symbol, p.side)
+                self.pending[key] = {"oid": oid, "amount": amount, "px": p.avg, "until": time.time() + ENTRY_WAIT,
+                                     "his_size": p.size, "lev": lev}
+                return [self._m(f"{his}\n→ цена ушла: сейчас {fmt(px)}, на {worse:.1%} хуже его входа. По рынку не "
+                                f"вхожу — поставил лимитку {p.side.upper()} {qty(p.symbol, amount, p.avg)} по его цене "
+                                f"{fmt(p.avg)} ({lev}x). Жду до {ENTRY_WAIT // 60} мин или пока Раст не закроет; "
+                                f"исполнится — сразу поставлю стопы.")]
             fill = await self.ex.market_order(info.symbol, "buy" if p.side == "long" else "sell", amount, False,
                                               p.side, ref_px=px)
         except Exception as e:
@@ -753,6 +803,65 @@ class Copier:
         if st.stop_ids:
             msgs += await self._tpsl(his, quiet=True, force=True)
         return msgs
+
+    # ---------- поздний вход лимиткой ----------
+    async def poll_pending(self, rast: dict, k: Optional[float], now: Optional[float] = None) -> list:
+        """Лимитки на вход: исполнилась — копия со стопами; Раст закрыл или вышло время — снять."""
+        now = now or time.time()
+        out = []
+        for key, pd in list(self.pending.items()):
+            if key in self.syms:                      # уже копия (не должно быть) — лимитку не ведём
+                self.pending.pop(key, None)
+                continue
+            info = self.ex.market(key[0])
+            if info is None:
+                self.pending.pop(key, None)
+                continue
+            his = rast.get(key)
+            try:
+                status, filled, avg = await self.ex.order_status(info.symbol, pd["oid"])
+            except Exception as e:
+                log.warning("pending %s: %r", key, e)
+                continue
+            if status in ("closed", "filled") or filled >= pd["amount"] - info.step / 2:
+                out += await self._finish_pending(key, his, k, None, filled_known=filled, avg=avg)
+            elif his is None:
+                out += await self._finish_pending(key, None, k, f"Раст закрыл {kname(key)} до исполнения лимитки")
+            elif now > pd["until"] or status in ("canceled", "cancelled", "expired", "rejected"):
+                out += await self._finish_pending(key, his, k, f"Лимитка {kname(key)} по {fmt(pd['px'])} не "
+                                                                f"исполнилась за {ENTRY_WAIT // 60} мин")
+        return out
+
+    async def _finish_pending(self, key: tuple, his: Optional[Pos], k: Optional[float], why: Optional[str],
+                              filled_known: Optional[float] = None, avg: Optional[float] = None) -> list:
+        """Снять лимитку (если why) и взять в копию то, что успело исполниться; Раста уже нет — закрыть это."""
+        pd = self.pending.get(key)
+        info = self.ex.market(key[0])
+        if pd is None or info is None:
+            self.pending.pop(key, None)
+            return []
+        filled = filled_known
+        try:
+            if why:
+                await self.ex.cancel_stops(info.symbol, [pd["oid"]])     # снятие ордера по id, ошибки — в лог
+                _, filled, avg = await self.ex.order_status(info.symbol, pd["oid"])
+            _, amt = await self.ex.position(info.symbol, key[1])         # что реально стоит на бирже
+        except Exception as e:
+            log.exception("finish pending %s", key)
+            return [self._m(f"⚠️ {kname(key)}: не смог разобраться с лимиткой на вход ({e}) — проверь ордера сам.")]
+        self.pending.pop(key, None)
+        got = min(amt, filled) if filled else amt
+        if got < info.min_amount:
+            return [self._m(f"{why}. Снял её — копии нет.")] if why else []
+        self.syms[key] = SymState(key[1], got, his_size=pd["his_size"])
+        head = (f"{why}; успело исполниться {qty(key[0], got, pd['px'])} — " if why
+                else f"✅ Лимитка на вход исполнилась: {key[1].upper()} {key[0]} {qty(key[0], got, pd['px'])} "
+                     f"по {fmt(avg or pd['px'])}. ")
+        if his is None:
+            return [self._m(head + "закрываю.")] + await self._close(key, manual=True)
+        msgs = [self._m(head + ("веду как копию." if why else "Ставлю стопы как у Раста."))]
+        rest = await self._sync(key, his, k)
+        return msgs + [m for m in rest if "копия уже совпадает" not in m.text]
 
     # ---------- ликвидация против стопа ----------
     def _lev(self, p: Pos, px: Optional[float], cap: Optional[int] = None) -> int:

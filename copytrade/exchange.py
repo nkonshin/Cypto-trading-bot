@@ -109,6 +109,27 @@ class PaperAdapter:
     async def account(self) -> dict:
         return {"wallet": self.equity, "equity": self.equity, "free": self.equity}
 
+    async def limit_order(self, sym: str, side: str, amount: float, price: float, pos_side: str) -> str:
+        """Бумажная лимитка: исполняется целиком, когда цена дошла (проверка — в order_status)."""
+        self._sid += 1
+        oid = f"{sym}:lim:{self._sid}"
+        self.limits = getattr(self, "limits", {})
+        self.limits[oid] = {"sym": sym, "side": side, "amount": amount, "price": price, "pos_side": pos_side,
+                            "status": "open", "filled": 0.0}
+        self.orders.append(("limit", sym, side, amount, price))
+        return oid
+
+    async def order_status(self, sym: str, oid: str):
+        o = getattr(self, "limits", {}).get(oid)
+        if o is None:
+            return "canceled", 0.0, None
+        if o["status"] == "open":
+            px = await self.price(sym)
+            if (o["side"] == "buy" and px <= o["price"]) or (o["side"] == "sell" and px >= o["price"]):
+                await self.market_order(sym, o["side"], o["amount"], False, o["pos_side"])
+                o["status"], o["filled"] = "closed", o["amount"]
+        return o["status"], o["filled"], o["price"] if o["filled"] else None
+
     async def margin_info(self, sym: str, side: str) -> Optional[dict]:
         """Бумажный счёт маржу и ликвидацию не моделирует."""
         return None
@@ -159,6 +180,10 @@ class PaperAdapter:
         return await self.set_stops(sym, pos_side, amount, tp, sl) if (tp or sl) else []
 
     async def cancel_stops(self, sym: str, ids: list) -> None:
+        for oid in ids or []:
+            lim = getattr(self, "limits", {}).get(oid)
+            if lim and lim["status"] == "open":
+                lim["status"] = "canceled"
         if set(ids or []) & set(self.stop_ids.get(sym, [])):
             self.stops.pop(sym, None)
             self.stop_ids.pop(sym, None)
@@ -259,6 +284,16 @@ class CcxtAdapter:
 
     def _p(self, extra: dict) -> dict:
         return {**extra, "hedged": True} if self.hedged else extra
+
+    async def limit_order(self, sym: str, side: str, amount: float, price: float, pos_side: str) -> str:
+        """Лимитка на вход (поздний вход по цене Раста). → id ордера."""
+        o = await self.ex.create_order(sym, "limit", side, amount, price, self._p({}))
+        return o["id"]
+
+    async def order_status(self, sym: str, oid: str):
+        """(статус ccxt: open/closed/canceled, исполнено в монетах, средняя цена)."""
+        o = await self.ex.fetch_order(oid, sym)
+        return o.get("status"), float(o.get("filled") or 0), (float(o["average"]) if o.get("average") else None)
 
     async def move_own_sl(self, sym: str, side: str, sl: float) -> dict:
         """Своя (ручная) позиция Никиты: новый стоп-маркет на весь объём, затем снять прежние стопы ЭТОЙ стороны.
