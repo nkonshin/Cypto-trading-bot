@@ -17,6 +17,20 @@ class MarketInfo:
     max_leverage: int = 125
 
 
+def _close_blocked(e: BaseException) -> bool:
+    """BingX: закрывать нечего — объём позиции уже занят другой лимиткой на закрытие."""
+    t = str(e)
+    return "101212" in t or "Insufficient available amount to close" in t
+
+
+class PartialStops(Exception):
+    """SL встал, TP — нет: ids — то, что стоит на бирже, error — почему не встал TP."""
+
+    def __init__(self, ids: list, error: BaseException):
+        super().__init__(f"TP не встал: {error}")
+        self.ids, self.error = ids, error
+
+
 def ccxt_symbol(raw: str) -> str:
     """«BTCUSDT» → «BTC/USDT:USDT»."""
     return f"{raw[:-4]}/USDT:USDT"
@@ -129,6 +143,11 @@ class PaperAdapter:
         self.orders.append(("stops", sym, tp, sl, amount))
         return ids
 
+    async def replace_stops(self, sym: str, pos_side: str, amount: float, tp, sl, old_ids: list,
+                            old_tp: Optional[float] = None) -> list:
+        await self.cancel_stops(sym, old_ids)
+        return await self.set_stops(sym, pos_side, amount, tp, sl) if (tp or sl) else []
+
     async def cancel_stops(self, sym: str, ids: list) -> None:
         if set(ids or []) & set(self.stop_ids.get(sym, [])):
             self.stops.pop(sym, None)
@@ -224,19 +243,56 @@ class CcxtAdapter:
         return float(o.get("average") or o.get("price") or 0) or ref_px or await self.price(sym)
 
     async def set_stops(self, sym: str, pos_side: str, amount: float, tp, sl) -> list:
-        """TP и SL уходят на биржу одновременно (каждый запрос ~0.3 с). Не прошёл один — снимаю прошедший и
-        поднимаю ошибку: лучше «стопов нет» (сторож напомнит), чем ордер, о котором копировщик не знает."""
+        return await self.replace_stops(sym, pos_side, amount, tp, sl, [])
+
+    async def replace_stops(self, sym: str, pos_side: str, amount: float, tp, sl, old_ids: list,
+                            old_tp: Optional[float] = None) -> list:
+        """SL — стоп-маркет (сработает при любом движении), TP — лимитный ордер в стакане: мейкер 0.02% вместо
+        тейкера 0.05% и ровно по цене тейка.
+        Порядок: новый SL → снять старые (old_ids) → новый TP. Демо BingX 03.12 (hedge): вторую тейк-лимитку на
+        весь объём при живой первой биржа не берёт («Insufficient available amount to close»), второй стоп берёт;
+        лимитка по уже пройденной цене исполняется сразу и закрывает позицию — стоп после неё не встанет.
+        Не встал новый SL — ошибка, старые стоят как стояли. Не встал TP — PartialStops, SL стоит.
+        Позицию сократили — биржа сама уменьшает объём стопа (id тот же), а тейк-лимитку пересоздаёт под НОВЫМ id:
+        по старому id её не снять, и новый TP упирается в неё. Тогда ищем свою лимитку по цене прежнего тейка
+        (old_tp) на той же стороне позиции, снимаем и ставим TP ещё раз. Без old_tp чужие лимитки не трогаем.
+        Позиция закрылась (тейком, стопом, руками) — биржа сама снимает оставшиеся ордера."""
         close_side = "sell" if pos_side == "long" else "buy"
-        legs = [(key, px) for key, px in (("takeProfitPrice", tp), ("stopLossPrice", sl)) if px]
-        res = await asyncio.gather(*(self.ex.create_order(sym, "market", close_side, amount, None,
-                                                          self._p({key: px, "reduceOnly": True}))
-                                     for key, px in legs), return_exceptions=True)
-        ids = [r["id"] for r in res if not isinstance(r, BaseException)]
-        errors = [r for r in res if isinstance(r, BaseException)]
-        if errors:
-            await self.cancel_stops(sym, ids)
-            raise errors[0]
+        ids = []
+        if sl:
+            o = await self.ex.create_order(sym, "market", close_side, amount, None,
+                                           self._p({"stopLossPrice": sl, "reduceOnly": True}))
+            ids.append(o["id"])
+        await self.cancel_stops(sym, old_ids)
+        if tp:
+            try:
+                try:
+                    o = await self.ex.create_order(sym, "limit", close_side, amount, tp, self._p({"reduceOnly": True}))
+                except Exception as e:
+                    if not (old_tp and _close_blocked(e) and await self._cancel_stale_tp(sym, pos_side, close_side,
+                                                                                         {old_tp, tp})):
+                        raise
+                    o = await self.ex.create_order(sym, "limit", close_side, amount, tp, self._p({"reduceOnly": True}))
+                ids.append(o["id"])
+            except Exception as e:
+                if not ids:
+                    raise
+                raise PartialStops(ids, e)
         return ids
+
+    async def _cancel_stale_tp(self, sym: str, pos_side: str, close_side: str, prices: set) -> bool:
+        """Своя тейк-лимитка, пересозданная биржей под новым id: LIMIT на закрытие этой стороны по цене тейка."""
+        found = False
+        for o in await self.ex.fetch_open_orders(sym):
+            info = o.get("info") or {}
+            ps = (info.get("positionSide") or "").upper()
+            if (info.get("type") == "LIMIT" and o.get("side") == close_side
+                    and (not self.hedged or ps == pos_side.upper())
+                    and any(o.get("price") is not None and abs(float(o["price"]) - p) < 1e-6 for p in prices)):
+                await self.ex.cancel_order(o["id"], sym)
+                log.info("сняла пересозданную биржей тейк-лимитку %s по %s", o["id"], o.get("price"))
+                found = True
+        return found
 
     async def cancel_stops(self, sym: str, ids: list) -> None:
         for oid in ids:

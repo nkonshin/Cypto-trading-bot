@@ -28,6 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Optional
 
+from copytrade.exchange import PartialStops
 from copytrade.model import Event, Msg, Pos
 from copytrade.sizing import fit_margin, floor_step
 
@@ -233,10 +234,14 @@ class Copier:
             drift = await self._check_drift(key, info)
             if drift:
                 return [self._m(drift if drift != "detached" else f"{kname(key)} отцеплена — не трогаю.")]
-            old = list(st.stop_ids)
-            st.stop_ids = await self.ex.set_stops(info.symbol, st.side, st.expected, st.tp, sl)   # сначала новые
-            await self.ex.cancel_stops(info.symbol, old)                                         # потом старые
+            # новый SL → снять старые → TP заново (вторую тейк-лимитку при живой первой BingX не берёт)
+            st.stop_ids = await self.ex.replace_stops(info.symbol, st.side, st.expected, st.tp, sl, st.stop_ids,
+                                                      old_tp=st.tp)
             st.sl, st.sl_tighten = sl, True
+        except PartialStops as e:
+            st.stop_ids, st.sl, st.sl_tighten, tp_was = e.ids, sl, True, st.tp
+            st.tp = None
+            return [self._m(f"🛡 SL {kname(key)} → {fmt(sl)} стоит, а TP {fmt(tp_was)} лимиткой не встал ({e.error}).")]
         except Exception as e:
             log.exception("set_sl %s", key)
             return [self._m(f"ОШИБКА при установке SL {kname(key)}: {e}")]
@@ -716,11 +721,15 @@ class Copier:
             drift = None if fresh else await self._check_drift(key, info)
             if drift:
                 return [] if drift == "detached" else [self._m(drift)]
-            await self.ex.cancel_stops(info.symbol, st.stop_ids)
-            st.stop_ids = []
-            if tp or sl:
-                st.stop_ids = await self.ex.set_stops(info.symbol, st.side, st.expected, tp, sl)
+            # новый SL → снять старые → новый TP (стоп есть всё время, тейки-лимитки не конфликтуют)
+            st.stop_ids = await self.ex.replace_stops(info.symbol, st.side, st.expected, tp, sl, st.stop_ids,
+                                                      old_tp=st.tp)
             st.tp, st.sl = tp, sl
+        except PartialStops as e:
+            log.warning("tpsl %s: %s", key, e)
+            st.stop_ids, st.tp, st.sl = e.ids, None, sl
+            return [self._m(f"⚠️ {kname(key)}: SL {fmt(sl)} стоит, а TP {fmt(tp)} лимиткой не встал ({e.error}). "
+                            f"Если цена уже прошла тейк — позиция могла закрыться им.")]
         except Exception as e:
             log.exception("tpsl %s", key)
             return [self._m(f"ОШИБКА при выставлении TP/SL {kname(key)}: {e}")]
