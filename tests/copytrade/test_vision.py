@@ -263,3 +263,11 @@ def test_kick_flat_panel_reads_zero_positions(reader):
     r = reader.read(cv2.imread(os.path.join(FX, "kick_flat_position_o.jpg")))
     assert r.ok, r.reason
     assert r.n_tab == 0 and r.positions == ()
+
+
+def test_kick_sl_amount_dollar_misread_still_reads_stops(reader):
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_short01_sl_dollar_as_3.jpg")))
+    assert r.ok, r.reason
+    (p,) = r.positions
+    assert (p.side, p.size, p.avg) == ("short", 0.1, 52716.7)
+    assert p.tpsl_known and (p.tp, p.sl) == (52200.0, 53300.0)

@@ -18,7 +18,8 @@ _SYMBOL = re.compile(r"^[A-Z0-9]{2,15}USDT$")
 _UNIT = re.compile(r"(?i)ion\w*\s*\(\s*([A-Za-z0-9]{2,10})\s*\)")
 # цена TP/SL — число прямо перед своей суммой «($…)», либо «--», если не задано
 # OCR иногда читает «$» как «5»/«S»: «(583.86)» вместо «($83.66)»
-_TPSL_TOKEN = re.compile(r"(\d[\d.,]*)(?=\([$S5s])|(?<![\d.,$])[-—–]{1,2}(?![\d])")   # «--» бывает «-»
+# 03.12 Kick: «$» читается и как «3»/«8» — «53,300.0(358.33)»; цена — любое число перед «(», дальше её проверяет сумма
+_TPSL_TOKEN = re.compile(r"(\d[\d.,]*)(?=\(-?[$S5s38]?\d)|(?<![\d.,$])[-—–]{1,2}(?![\d])")   # «--» бывает «-»
 
 
 def norm(text: str) -> str:
@@ -84,7 +85,7 @@ def _prices(tokens, mark):
     return tuple(out)
 
 
-_PRICE_AMOUNT = re.compile(r"(\d[\d.,]*)\(([$S5s]?)([\d.,]*\d)")
+_PRICE_AMOUNT = re.compile(r"(\d[\d.,]*)\(-?([$S5s38]?)([\d.,]*\d)")
 
 
 def tpsl_verdicts(text: str, mark: Optional[float], avg: Optional[float], size: Optional[float]) -> dict:

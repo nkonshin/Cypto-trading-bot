@@ -32,6 +32,10 @@ HEARTBEAT_OK, HEARTBEAT_BLIND, BALANCE_EVERY = 60, 20, 60
 # ключевого кадра: +4.2 с ожидания кадра и +1.5–3 с OCR.
 CONFIRM_GAP = 0.4
 START_EVERY = 2.0             # панели ещё ни разу не видели — читать не чаще (кадров 5 в секунду)
+# После события TP/SL позиции не прочитались — перечитывать раз в TPSL_RETRY с в течение TPSL_WINDOW с, а не ждать
+# контроля через минуту (03.12: SL Раста узнали только через 60 с). У нижних карточек Kick TP/SL не видно вовсе —
+# поэтому окно ограничено.
+TPSL_RETRY, TPSL_WINDOW = 2.0, 30.0
 HIS_BALANCE_MAX_AGE = 15 * 60
 EQUITY_EVERY, EQUITY_FRESH = 15, 30   # наш баланс BingX — в фоне раз в 15 с; в момент сделки годен, если моложе 30 с
 ALERT_AFTER = 180
@@ -125,6 +129,7 @@ class App:
         self.frame_no = 0
         self.frame_ready = asyncio.Event()
         self.read_t = 0.0                          # когда пришёл кадр, прочитанный последним
+        self.tpsl_until = 0.0                      # до какого времени дочитывать неизвестные TP/SL
         self.blind_alerted = False
         self.blind_alert_at = 0.0
         self.offline_alerted = False
@@ -280,8 +285,10 @@ class App:
                 log.info("подтверждено: панель не менялась %.1f с", now - self.read_t)
                 await self._apply(t.update(replace(t.last_reading, ts=now)), t.last_reading)
             return
+        stops_unknown = any(not p.tpsl_known for p in (t.confirmed or {}).values())
         why = ("изменение" if changed else
                "старт" if t.confirmed is None and now - self.last_ocr >= START_EVERY else
+               "стопы" if stops_unknown and now < self.tpsl_until and now - self.last_ocr >= TPSL_RETRY else
                "контроль" if now - self.last_ocr > (HEARTBEAT_OK if ok else HEARTBEAT_BLIND) else "")
         if not why:
             return
@@ -301,6 +308,8 @@ class App:
         await self._apply(t.update(reading), reading)
 
     async def _apply(self, events, reading) -> None:
+        if any(e.kind != "tpsl" for e in events):      # позиция появилась/изменилась — её TP/SL дочитать быстро
+            self.tpsl_until = (self.read_t or time.time()) + TPSL_WINDOW
         if events:
             self.save_frame("_".join(e.kind for e in events))
         elif not reading.ok and reading.reason != self.last_reason:

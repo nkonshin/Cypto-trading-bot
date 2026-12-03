@@ -139,3 +139,23 @@ def test_latest_frame_wins_while_busy(make_app):
         task.cancel()
     asyncio.run(go())
     assert seen[0] == "f1" and seen[-1] == "f4" and len(seen) < 4
+
+
+def test_unknown_stops_are_reread_soon_not_in_a_minute(make_app):
+    """03.12: при первом чтении TP/SL не прочитался — бот узнал SL Раста только на плановой проверке через 60 с.
+    После события, пока TP/SL позиции неизвестны, перечитываем раз в 2 с (в течение 30 с)."""
+    no_stops = Pos("BTCUSDT", "short", 0.1, 52716.7, 91.1, 53189.9)
+    with_stops = Pos("BTCUSDT", "short", 0.1, 52716.7, 91.1, 53189.9, 52200.0, 53300.0, True)
+    app = make_app(Reading(True, (no_stops,), 1), Reading(True, (with_stops,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.5)])                    # базовая линия без стопов
+    feed(app, [("a", 1001.0), ("a", 1002.0), ("a", 1002.6), ("a", 1003.2)])
+    assert len(app.reader.calls) == 2                            # перечитали через ~2 с
+    assert app.tracker.confirmed[("BTCUSDT", "short")].sl == 53300.0
+
+
+def test_stop_rereads_end_after_window(make_app):
+    no_stops = Pos("BTCUSDT", "short", 0.1, 52716.7, 91.1, 53189.9)
+    app = make_app(Reading(True, (no_stops,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.5)])
+    feed(app, [("a", 1000.5 + i) for i in range(1, 45)])
+    assert len(app.reader.calls) <= 1 + 16                      # ≤ 30 с по разу в 2 с, дальше — только контроль
