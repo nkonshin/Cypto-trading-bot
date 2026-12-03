@@ -108,6 +108,7 @@ def test_sl_first_then_tp_as_resting_limit():
     assert ids == ["o1", "o2"]
     (t1, s1, a1, p1, k1), (t2, s2, a2, p2, k2) = ex.created
     assert (t1, s1, a1, p1, k1["stopLossPrice"]) == ("market", "buy", 0.05, None, 52211.0)
+    assert k1["workingType"] == "CONTRACT_PRICE"           # по последней цене, как стопы Раста и ручные
     assert (t2, s2, a2, p2) == ("limit", "buy", 0.05, 51501.0)
     assert k2.get("reduceOnly") and k2.get("hedged") and "takeProfitPrice" not in k2
 

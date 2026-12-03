@@ -260,8 +260,12 @@ class CcxtAdapter:
         close_side = "sell" if pos_side == "long" else "buy"
         ids = []
         if sl:
+            # по последней цене сделки, как у Раста («Trigger Price (Latest)») и у ручных стопов в приложении;
+            # по умолчанию API ставит MARK_PRICE — 03.12 на всплеске последняя дошла до 54 654, маркировочная до
+            # SL 54 650 — нет, и стоп бота не сработал
             o = await self.ex.create_order(sym, "market", close_side, amount, None,
-                                           self._p({"stopLossPrice": sl, "reduceOnly": True}))
+                                           self._p({"stopLossPrice": sl, "reduceOnly": True,
+                                                    "workingType": "CONTRACT_PRICE"}))
             ids.append(o["id"])
         await self.cancel_stops(sym, old_ids)
         if tp:
