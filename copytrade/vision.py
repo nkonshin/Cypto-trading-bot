@@ -21,7 +21,7 @@ CARD_FULL_H = 82                             # от строки монеты д
 CUT_MIN_H = 56                               # обрезанная карточка: видно хотя бы строку объёма и маржи
 _BUTTONS = (re.compile(r"(?i)clo"), re.compile(r"(?i)rev[eo]r"))   # «Close Position», «Reverse»
 ANCHOR_MIN_SCORE = 0.8
-SIZE_DX, SIZE_W, SIZE_H = 0, 70, 16          # вырезка значения объёма: от левого края панели; dy — в Layout
+SIZE_W, SIZE_H = 70, 16                      # вырезка значения объёма: от левого края панели; dx, dy — в Layout
 PANEL_SCALE, TPSL_SCALE, BAL_SCALE = 2, 4, 3
 # строка TP/SL: (масштаб OCR, сдвиг по y) — по очереди, до первого чтения, где цена сошлась со своей суммой.
 # Мелкий шрифт в цвете: одно и то же чтение рушится от сдвига на пиксель или масштаба 1.375 вместо 1.38.
@@ -55,6 +55,7 @@ class Layout:
     scales: Optional[tuple] = None  # Kick: масштаб панели ищется в этом диапазоне; size/anchor_search/
     #                                 panel_bottom/balance тогда — в координатах исходного кадра 1920×1080,
     #                                 anchor_at = (0, 0), panel — от якоря
+    size_dx: int = 0               # вырезка объёма: отступ от левого края панели (Kick — за рамкой карточки)
 
 
 # Twitch (до 30.11.2026): ультраширокая сцена 1720×720, эталон — кадр short_btc_a.
@@ -68,7 +69,7 @@ TWITCH = Layout("twitch", (1720, 720), "tabs_anchor.png", (395, 431), (250, 60, 
 # (Home/Markets/Trade) — последняя читается обрезанной.
 KICK = Layout("kick", (1920, 1080), "tabs_anchor_kick.png", (0, 0), (300, 40, 460, 860), (-130, -3, 367, 140),
               864, 149, (15, 920, 380, 85), None, None, (66, 84, 296, 18), (170, 90, 160), True, 40,
-              scales=(1.10, 1.56))
+              scales=(1.10, 1.56), size_dx=10)
 # У Kick ширина панели и строки TP/SL — в пикселях исходного кадра (окно BitBase ≈ 357 px, вырезка чуть шире):
 # в приведённом кадре она 367/масштаб; правее — уже график, его текст ломает разбор строки TP/SL.
 _TEMPLATES = {}
@@ -255,6 +256,12 @@ class PanelReader:
             return "", 0.0
         return str(res[0][0]), float(res[0][1])
 
+    def _size_rect(self, cx, cy, sym_box):
+        """Вырезка значения объёма. На Kick рамка карточки у левого края роняла уверенность «0.1000» до 0.77
+        (порог голоса 0.8) — вырезка начинается правее неё."""
+        L = self.layout
+        return (cx + L.size_dx, cy + sym_box.y + L.size_dy, SIZE_W - L.size_dx, SIZE_H)
+
     def _size_votes(self, frame, rect, panel_size):
         """Дополнительные чтения объёма (×3, ×2, ×4, только распознаватель) — до двух совпадений с панелью."""
         votes = []
@@ -281,7 +288,7 @@ class PanelReader:
             self.last_votes = "не нужны: позиция не менялась"
         else:
             panel_size = parse_card(boxes, sym_box, symbol, None, None)[0]
-            rect = (cx + SIZE_DX, cy + sym_box.y + self.layout.size_dy, SIZE_W, SIZE_H)
+            rect = self._size_rect(cx, cy, sym_box)
             votes = self._size_votes(frame, rect, panel_size.size if panel_size else None)
             self.last_votes = votes
             pos, why = parse_card(boxes, sym_box, symbol, None, flev, votes)
@@ -350,7 +357,7 @@ class PanelReader:
             pos = quick
             self.last_votes = "не нужны: позиция не менялась"
         else:
-            rect = (cx + SIZE_DX, cy + sym_box.y + self.layout.size_dy, SIZE_W, SIZE_H)
+            rect = self._size_rect(cx, cy, sym_box)
             votes = self._size_votes(frame, rect, quick.size if quick else None)
             self.last_votes = votes
             pos, why = parse_card_cut(boxes, sym_box, symbol, votes)

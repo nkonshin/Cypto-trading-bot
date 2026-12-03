@@ -234,3 +234,26 @@ def test_kick_scale_search_pauses_without_panel():
     assert t > 0
     vision.geometry(blank)
     assert vision._KICK_SCALE["fail_at"] == t                     # следующие 20 с без полного перебора
+
+
+def test_kick_size_crop_clear_of_card_border(reader):
+    """03.12: вырезка объёма на Kick захватывала рамку карточки — «0.1000» читалось с уверенностью 0.76–0.79
+    (порог 0.8), голоса пропадали, и позиция 3 минуты не подтверждалась. Вырезка начинается правее рамки."""
+    f = cv2.imread(os.path.join(FX, "kick_short01_tp51501_sl52211.jpg"))
+    seen = []
+    orig = reader.ocr_line
+
+    def spy(frame, rect, scale):
+        t, c = orig(frame, rect, scale)
+        seen.append((t, c))
+        return t, c
+    reader.ocr_line = spy
+    try:
+        r = reader.read(f, with_balance=True)
+    finally:
+        reader.ocr_line = orig
+    assert r.ok, r.reason
+    (p,) = r.positions
+    assert (p.symbol, p.side, p.size, p.avg, p.leverage) == ("BTCUSDT", "short", 0.1, 52036.3, 60)
+    assert p.tpsl_known and (p.tp, p.sl) == (51501.0, 52211.0)
+    assert seen and all(t == "0.1000" and c >= 0.9 for t, c in seen), seen
