@@ -335,3 +335,28 @@ def test_two_different_verified_variants_close_in_probability_are_not_guessed(re
     P = _probs(seq, chars)
     monkeypatch.setattr(reader, "_rec_probs", lambda img, pts: (P, chars))
     assert reader._alt_tpsl("short", 54280.8, 54131.6, 0.05) == (52950.0, 54450.0)
+
+
+@pytest.mark.parametrize("name,avg,margin,sl", [("kick_strk_short50000_size_comma_as_dot", 0.04286, 108.5257, 0.044),
+                                                ("kick_strk_short50000_size_comma_as_dot_b", 0.03956, 100.0436, None)])
+def test_kick_thousands_comma_read_as_dot_in_size_votes(reader, name, avg, margin, sl):
+    """03.12: панель читает «50,000», а обе вырезки голосования — «50.000» (запятая на 9 px похожа на точку):
+    два голоса за 50 перевешивали, сверка с маржой отбрасывала позицию — шорты STRK на 0.04286 (+$147 у Раста)
+    и 0.03956 бот видел, но 75 с и 3.5 мин не мог подтвердить."""
+    r = reader.read(cv2.imread(os.path.join(FX, name + ".jpg")))
+    assert r.ok, r.reason
+    (p,) = r.positions
+    assert (p.symbol, p.side, p.size, p.avg, p.margin, p.leverage) == ("STRKUSDT", "short", 50000.0, avg, margin, 20)
+    assert p.tpsl_known and p.sl == sl          # во втором кадре стопов ещё нет — строки TP/SL нет
+
+
+def test_size_vote_thousands_group_counts_for_panel_value_only():
+    from copytrade.vision import size_vote_value
+    assert size_vote_value("50.000", 0.9, 50000.0) == 50000.0       # запятая → точка
+    assert size_vote_value("50,.000", 0.83, 50000.0) == 50000.0     # лишний знак между группами
+    assert size_vote_value("50.000", 0.9, None) == 50.0             # панель не прочитана — как есть
+    assert size_vote_value("50.000", 0.9, 50.0) == 50.0
+    assert size_vote_value("0.100", 0.9, 0.1) == 0.1                # дробный объём — разделитель значим
+    assert size_vote_value("0.100", 0.9, 100.0) == 0.1                # «0,100» — не запись тысяч
+    assert size_vote_value("5.000", 0.9, 50000.0) == 5.0            # другие цифры — голос не за панель
+    assert size_vote_value("50.000", 0.7, 50000.0) is None          # низкая уверенность

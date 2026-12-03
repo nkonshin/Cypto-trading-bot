@@ -223,6 +223,24 @@ def side_by_color(frame: np.ndarray, x: int, y: int, w: int = 40, h: int = 11) -
 
 FORM_TTL = 60.0   # форма ордера меняется редко — читаем её не чаще раза в минуту (экономия CPU)
 
+SIZE_VOTE_CONF = 0.8
+_THOUSANDS = re.compile(r"[1-9]\d{0,2}(?:[.,]+\d{3})+")
+
+
+def size_vote_value(text: str, conf: float, panel_size: Optional[float]) -> Optional[float]:
+    """Голос вырезки за объём. На Kick запятая тысяч в «50,000» (9 px) в увеличенной вырезке читается точкой —
+    «50.000» = 50; два таких голоса перевешивали верное чтение панели (03.12, STRK). Если вырезка — те же цифры
+    группами по три, что и объём панели, это голос за панель: разделитель здесь не различить, а неверную
+    трактовку (×1000) всё равно отсеет сверка объём × цена / маржа = плечо."""
+    if conf < SIZE_VOTE_CONF:
+        return None
+    v = parse_number(text)
+    if panel_size is not None and v != panel_size:
+        token = text.strip().split(" ")[0] if text else ""
+        if _THOUSANDS.fullmatch(token) and float(re.sub(r"[.,]", "", token)) == panel_size:
+            return panel_size
+    return v
+
 
 ALT_MIN_P = 0.01       # вторая гипотеза сети по цифре берётся в перебор, если её вероятность не меньше
 ALT_MAX_POS = 6        # позиций с заменами — не больше (вариантов до 2^6)
@@ -324,7 +342,7 @@ class PanelReader:
         votes = []
         for sc in (3, 2, 4):
             text, conf = self.ocr_line(frame, rect, sc)
-            votes.append(parse_number(text) if conf >= 0.8 else None)
+            votes.append(size_vote_value(text, conf, panel_size))
             if vote([panel_size] + votes) is not None:
                 break
         return votes
