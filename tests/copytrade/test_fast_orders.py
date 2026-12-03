@@ -247,3 +247,25 @@ def test_stale_copy_does_not_block_next_open():
     msgs = asyncio.run(c.on_event(Event("open", "BTCUSDT", None, his(size=0.2), side="short"), 0.5))
     assert c.managed(key) and c.syms[key].expected == 0.1 and ad.hpos[(BTC, "short")] == 0.1
     assert any("уже закрыта" in m.text for m in msgs)
+
+
+def test_resync_puts_rasts_stops_on_managed_copy_in_auto():
+    """03.12: SL Раста не читался — копия стояла без стопов; после перезапуска стопы прочитались, но сверка
+    только писала «копия на месте». Теперь в автомате сверка сразу ставит его TP/SL на копию."""
+    ad = Recorder()
+    c = Copier(ad, max_leverage=125)
+    asyncio.run(c.on_event(Event("open", "BTCUSDT", None, his(tp=None, sl=None), side="short"), 0.5))
+    assert not c.syms[("BTCUSDT", "short")].stop_ids
+    msgs = asyncio.run(c.resync({("BTCUSDT", "short"): his()}, 0.5, "Сверка:", auto=True))
+    st = c.syms[("BTCUSDT", "short")]
+    assert (st.tp, st.sl) == (51501.0, 52211.0) and st.stop_ids
+    assert any("TP/SL" in m.text for m in msgs)
+
+
+def test_resync_offers_rasts_stops_in_confirm_mode():
+    ad = Recorder()
+    c = Copier(ad, max_leverage=125)
+    asyncio.run(c.on_event(Event("open", "BTCUSDT", None, his(tp=None, sl=None), side="short"), 0.5))
+    msgs = asyncio.run(c.resync({("BTCUSDT", "short"): his()}, 0.5, "Сверка:"))
+    assert not c.syms[("BTCUSDT", "short")].stop_ids
+    assert any(m.buttons and "52 211" in m.text for m in msgs)

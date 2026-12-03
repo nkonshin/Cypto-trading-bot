@@ -529,7 +529,7 @@ class Copier:
                                              f"{await self._pnl_text(b)}\nПереставить у тебя так же?")]
         return []
 
-    async def resync(self, rast: dict, k: Optional[float], reason: str) -> list:
+    async def resync(self, rast: dict, k: Optional[float], reason: str, auto: bool = False) -> list:
         """Сверка после паузы/старта: что у Раста, что у нас; по расхождениям — предложения с кнопками."""
         msgs, lines = [], []
         for key in list(self.syms):
@@ -543,7 +543,16 @@ class Copier:
                 lines.append(f"{kname(key)}: у тебя {fmt(amt)} вместо {fmt(st.expected)} — считаю твоей, не трогаю.")
         for key, p in rast.items():
             if self.managed(key):
-                lines.append(f"{kname(key)}: копия на месте ({fmt(self.syms[key].expected)}), продолжаю вести.")
+                st = self.syms[key]
+                lines.append(f"{kname(key)}: копия на месте ({fmt(st.expected)}), продолжаю вести.")
+                if p.tpsl_known and ((p.tp, p.sl) != (st.tp, st.sl) or ((p.tp or p.sl) and not st.stop_ids)):
+                    # стопы Раста не совпали с копией (например, его SL раньше не читался) — сразу за ним
+                    if auto:
+                        msgs += await self._tpsl(p)
+                    else:
+                        msgs.append(self._offer("sync", key, f"У Раста по {kname(key)} TP {fmt(p.tp)} / SL {fmt(p.sl)}, "
+                                                             f"у твоей копии TP {fmt(st.tp)} / SL {fmt(st.sl)}. "
+                                                             f"Поставить как у него?"))
             else:
                 msgs += await self._entry(key, p, k, f"У Раста открыт {desc(p)}, у тебя копии нет.", show_his=False,
                                           ask="Открыть по рынку?", yes="Открыть", no="Не открывать")

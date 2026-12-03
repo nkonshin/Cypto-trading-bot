@@ -271,3 +271,13 @@ def test_kick_sl_amount_dollar_misread_still_reads_stops(reader):
     (p,) = r.positions
     assert (p.side, p.size, p.avg) == ("short", 0.1, 52716.7)
     assert p.tpsl_known and (p.tp, p.sl) == (52200.0, 53300.0)
+
+
+def test_kick_sl_six_read_as_four_corrected_by_amount(reader):
+    """03.12: SL Раста 54 650 OCR читал как 54 450 во всех 6 попытках — сумма не сходилась, стопы отбрасывались
+    целиком, копия стояла без стопа."""
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_short005_sl54650_read_as_54450.jpg")))
+    assert r.ok, r.reason
+    (p,) = r.positions
+    assert (p.side, p.size, p.avg) == ("short", 0.05, 54131.6)
+    assert p.tpsl_known and (p.tp, p.sl) == (52950.0, 54650.0)

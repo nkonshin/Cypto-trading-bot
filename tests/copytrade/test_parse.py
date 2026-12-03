@@ -1,6 +1,6 @@
 from copytrade.model import Box, Pos
 from copytrade.parse import (find_cards, parse_balance, parse_card, parse_card_cut, parse_form, parse_number,
-                             parse_tab, parse_tpsl, tpsl_lone, tpsl_verdicts, valid_tpsl)
+                             parse_tab, parse_tpsl, tpsl_fix, tpsl_lone, tpsl_verdicts, valid_tpsl)
 
 
 def B(x, y, text, conf=0.99):
@@ -227,3 +227,13 @@ def test_tpsl_dollar_read_as_3_or_8_still_checks_out():
         assert tpsl_verdicts(text, 53189.9, 52716.7, 0.1) == {52200.0: "ok", 53300.0: "ok"}, text
     # та же строка, но SL прочитан неверно (53,800) — сумма не сходится
     assert tpsl_verdicts("52,200.0($51.67)/53,800.0(358.33)", 53189.9, 52716.7, 0.1)[53800.0] == "bad"
+
+
+def test_tpsl_fix_four_six_confusion_by_amount():
+    """OCR путает 6 и 4 в цене: 03.12 SL «54,650.0($25.92)» читался «54,450.0($25.92)» (SHORT 0.05 по 54 131.6),
+    01.12 «60,600.0($189.62)» — «60,400.0» (SHORT 0.2 по 59 651.9). Сумма в скобках однозначно даёт верную цену."""
+    assert tpsl_fix("52,950.0($59.08)/54,450.0($25.92))", 54280.8, 54131.6, 0.05) == {54450.0: 54650.0}
+    assert tpsl_fix("--/60,400.0($189.62)", 59086.1, 59651.9, 0.2) == {60400.0: 60600.0}
+    assert tpsl_fix("52,950.0($59.08)/54,650.0($25.92)", 54280.8, 54131.6, 0.05) == {}          # всё сходится
+    assert tpsl_fix("52,950.0($59.08)/54,350.0($25.92)", 54280.8, 54131.6, 0.05) == {}          # 3≠6 — не угадываем
+    assert tpsl_fix("52,950.0($59.08)/54,450.0($99.99)", 54280.8, 54131.6, 0.05) == {}          # сумма не даёт цену

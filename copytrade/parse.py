@@ -88,6 +88,24 @@ def _prices(tokens, mark):
 _PRICE_AMOUNT = re.compile(r"(\d[\d.,]*)\(-?([$S5s38]?)([\d.,]*\d)")
 
 
+def _amounts(prefix: str, amt_tok: str) -> list:
+    """Кандидаты суммы из «($59.08)»: «$», прочитанный цифрой («(525.92)»), может быть и частью суммы."""
+    cands = []
+    for tok in {amt_tok, (prefix + amt_tok) if prefix.isdigit() else amt_tok}:
+        strict = parse_number(tok)
+        if strict is not None:
+            cands.append(strict)
+        digits = re.sub(r"\D", "", tok)
+        if digits:
+            cands.append(int(digits) / 100)
+    return cands
+
+
+def _amount_ok(price: float, avg: float, size: float, cands: list) -> bool:
+    expected = abs(price - avg) * size
+    return any(abs(c - expected) <= max(0.05, expected * 0.003) for c in cands)
+
+
 def tpsl_verdicts(text: str, mark: Optional[float], avg: Optional[float], size: Optional[float]) -> dict:
     """Сверка каждой цены TP/SL с её суммой в скобках: сумма = |цена − средняя| × объём (BitBase пишет ровно её:
     «60,600.0($189.62)» при SHORT 0.2 по 59 651.9). → {цена: "ok" | "bad" | "unknown"}.
@@ -100,21 +118,36 @@ def tpsl_verdicts(text: str, mark: Optional[float], avg: Optional[float], size: 
         if not (avg and size):
             out.setdefault(v, "unknown")
             continue
-        expected = abs(v - avg) * size
-        cands = []
-        for tok in {amt_tok, (prefix + amt_tok) if prefix.isdigit() else amt_tok}:
-            strict = parse_number(tok)
-            if strict is not None:
-                cands.append(strict)
-            digits = re.sub(r"\D", "", tok)
-            if digits:
-                cands.append(int(digits) / 100)
+        cands = _amounts(prefix, amt_tok)
         if not cands:
             out.setdefault(v, "unknown")
-        elif any(abs(c - expected) <= max(0.05, expected * 0.003) for c in cands):
+        elif _amount_ok(v, avg, size, cands):
             out[v] = "ok"
         else:
             out.setdefault(v, "bad")
+    return out
+
+
+# Цифры цены, которые OCR на этом шрифте путает: 01.12 SL 60,600 читался 60,400; 03.12 54,650 — 54,450.
+_DIGIT_SWAPS = {"4": "6", "6": "4"}
+
+
+def tpsl_fix(text: str, mark: Optional[float], avg: Optional[float], size: Optional[float]) -> dict:
+    """{прочитанная цена: верная} для цен, не сошедшихся со своей суммой, когда замена ровно одной цифры из
+    известной путаницы OCR (4↔6) даёт цену, сходящуюся с суммой, — и такая замена единственная."""
+    out = {}
+    if not (avg and size):
+        return out
+    for price_tok, prefix, amt_tok in _PRICE_AMOUNT.findall(norm(text).replace(" ", "")):
+        v = parse_price(price_tok, mark)
+        cands = _amounts(prefix, amt_tok)
+        if v is None or not cands or _amount_ok(v, avg, size, cands):
+            continue
+        s = f"{v:.1f}"
+        fixes = {float(s[:i] + _DIGIT_SWAPS[ch] + s[i + 1:]) for i, ch in enumerate(s) if ch in _DIGIT_SWAPS}
+        fixes = [f for f in fixes if _amount_ok(f, avg, size, cands)]
+        if len(fixes) == 1:
+            out[v] = fixes[0]
     return out
 
 

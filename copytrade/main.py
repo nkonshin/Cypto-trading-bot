@@ -212,7 +212,8 @@ class App:
         await self.tg.send(f"Режим копирования: {MODE_NAMES[mode]}, {auto}. Множитель {self.settings['mult']}"
                            + ("" if prev is None else f" (было: {prev})"))
         if self.copier and self.tracker.confirmed is not None and not is_paused(self.settings):
-            await self._send(await self.copier.resync(self.rast_now(), await self.k_now(), "Сверка позиций:"))
+            await self._send(await self.copier.resync(self.rast_now(), await self.k_now(), "Сверка позиций:",
+                                                      auto=bool(self.settings.get("auto"))))
 
     def _state_file(self) -> str:
         return os.path.join(shared.DATA_DIR, f"copies_{self.mode}.json")
@@ -339,7 +340,8 @@ class App:
             pos = ", ".join(desc(p) for p in ev.positions) or "позиций нет"
             head = f"Вижу панель Раста: {pos}. Его баланс {fmt(self.his_balance)} USDT."
             if self.copier and not is_paused(self.settings):
-                await self._send(await self.copier.resync(self.rast_now(), await self.k_now(), head))
+                await self._send(await self.copier.resync(self.rast_now(), await self.k_now(), head,
+                                                          auto=bool(self.settings.get("auto"))))
             else:
                 await self._send([head])
             return
@@ -382,13 +384,14 @@ class App:
             await self.tg.send(f"⏸ Пауза {until}. Я только смотрю и пишу, что делает Раст; твои позиции не трогаю.")
         if not paused and self.was_paused and self.copier:
             reason = "▶️ Пауза закончилась, продолжаю копирование. Сверка позиций:"
-            await self._send(await self.copier.resync(self.rast_now(), await self.k_now(), reason))
+            await self._send(await self.copier.resync(self.rast_now(), await self.k_now(), reason,
+                                                      auto=bool(self.settings.get("auto"))))
         # включили автомат — сразу сверка: что у Раста, что у тебя (свою позицию можно взять в копию кнопкой)
         auto = bool(s.get("auto"))
         if auto and not self.was_auto and not mode_changed and not paused and self.copier \
                 and self.tracker.confirmed is not None:
             await self._send(await self.copier.resync(self.rast_now(), await self.k_now(),
-                                                      "🤖 Автомат включён. Сверка позиций:"))
+                                                      "🤖 Автомат включён. Сверка позиций:", auto=True))
         self.was_auto = auto
         if paused and pu == -1 and now - self.pause_reminded > PAUSE_REMIND_EVERY:
             self.pause_reminded = now

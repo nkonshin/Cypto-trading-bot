@@ -12,7 +12,7 @@ import numpy as np
 
 from copytrade.model import Box, Pos, Reading
 from copytrade.parse import (find_cards, parse_balance, parse_card, parse_card_cut, parse_form, parse_number,
-                             parse_tab, parse_tpsl, tpsl_lone, tpsl_verdicts, valid_tpsl, vote)
+                             parse_tab, parse_tpsl, tpsl_fix, tpsl_lone, tpsl_verdicts, valid_tpsl, vote)
 
 # Следующая карточка ищется в окне под строкой монеты предыдущей: её строка монеты на +124 (у позиции без
 # стопов нет строки TP/SL — карточка короче) или на +149 (со строкой TP/SL).
@@ -340,6 +340,13 @@ class PanelReader:
                 verdict = tpsl_verdicts(text, mark, avg, size)
                 checks = [verdict.get(v, "unknown") for v in parsed if v is not None]
                 if "bad" in checks:
+                    # цифра 6 прочитана как 4 (или наоборот): сумма в скобках однозначно даёт верную цену
+                    fix = tpsl_fix(text, mark, avg, size)
+                    fixed = tuple(fix.get(v, v) if v is not None else None for v in parsed)
+                    if fixed != parsed and valid_tpsl(side, mark, *fixed) and all(
+                            v is None or v in fix.values() or verdict.get(v) == "ok" for v in fixed):
+                        self.last_tpsl = reads + [fixed]
+                        return fixed
                     parsed = None
                 elif checks and all(c == "ok" for c in checks):
                     self.last_tpsl = reads + [parsed]
