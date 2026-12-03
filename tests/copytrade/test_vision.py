@@ -257,3 +257,9 @@ def test_kick_size_crop_clear_of_card_border(reader):
     assert (p.symbol, p.side, p.size, p.avg, p.leverage) == ("BTCUSDT", "short", 0.1, 52036.3, 60)
     assert p.tpsl_known and (p.tp, p.sl) == (51501.0, 52211.0)
     assert seen and all(t == "0.1000" and c >= 0.9 for t, c in seen), seen
+
+
+def test_kick_flat_panel_reads_zero_positions(reader):
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_flat_position_o.jpg")))
+    assert r.ok, r.reason
+    assert r.n_tab == 0 and r.positions == ()

@@ -13,7 +13,7 @@ from copytrade.model import Box, Pos
 
 NUM_CONF = 0.9
 _NUM = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
-_TAB = re.compile(r"(?i)p\w{4,9}\s*\(\s*(\d{1,2})\s*\)")
+_TAB = re.compile(r"(?i)p\w{4,9}\s*\(\s*(\d{1,2}|[oO])\s*\)")   # «Position(o)» — ноль, прочитанный буквой
 _SYMBOL = re.compile(r"^[A-Z0-9]{2,15}USDT$")
 _UNIT = re.compile(r"(?i)ion\w*\s*\(\s*([A-Za-z0-9]{2,10})\s*\)")
 # цена TP/SL — число прямо перед своей суммой «($…)», либо «--», если не задано
@@ -166,7 +166,7 @@ def parse_tab(boxes) -> Optional[int]:
         if b.y < 20:
             m = _TAB.search(norm(b.text))
             if m:
-                return int(m.group(1))
+                return 0 if m.group(1) in "oO" else int(m.group(1))
     return None
 
 

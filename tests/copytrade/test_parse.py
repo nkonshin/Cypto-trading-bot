@@ -211,3 +211,9 @@ def test_tpsl_lost_dashes():
     assert tpsl_lone("43,210.0($3,288.38)", 59634.6, "short", 59651.9, 0.2) == (43210.0, None)
     assert tpsl_lone("50.6000($189.52)", 59634.6, "short", 59651.9, 0.2) is None       # сумма не сошлась
     assert tpsl_lone("60.600.0($189.62)/9", 59634.6, "short", 59651.9, 0.2) is None    # рядом ещё цифры
+
+
+def test_parse_tab_zero_read_as_letter_o():
+    """03.12, Kick: у Раста нет позиций, «Position (0)» читается «Position(o)» — бот слеп и не видит закрытия."""
+    assert parse_tab([B(15, 4, "Position(o)Open Orders（0)")]) == 0
+    assert parse_tab([B(15, 4, "Position (O)")]) == 0
