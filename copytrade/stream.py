@@ -71,6 +71,21 @@ async def kick_playlist(session: aiohttp.ClientSession, channel: str):
 RESOLVERS = {"kick": kick_playlist, "twitch": twitch_playlist}
 
 
+async def stop_process(proc: asyncio.subprocess.Process, timeout: float = 10) -> None:
+    """Убить ffmpeg и дождаться выхода. Не proc.wait(): если в трубе осталось больше 128 КБ, asyncio ставит её чтение
+    на паузу, конец трубы никто не видит, и wait() ждёт вечно (03.12 копировщик так час стоял слепой).
+    communicate() дочитывает трубу до конца."""
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.communicate(), timeout)
+    except Exception as e:                       # вплоть до таймаута — не висим, идём переподключаться
+        log.warning("ffmpeg не закрылся чисто: %r", e)
+
+
 class StreamSource:
     """Отдаёт ключевые кадры (≈ раз в 2 с) как BGR numpy. Сам переподключается и сам выбирает площадку."""
 
@@ -126,6 +141,5 @@ class StreamSource:
                 log.warning("поток прервался: %r", e)
                 await asyncio.sleep(3)
             finally:
-                if proc and proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
+                if proc:
+                    await stop_process(proc)

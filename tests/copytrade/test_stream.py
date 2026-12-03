@@ -54,3 +54,19 @@ def test_platform_order_from_settings():
     assert StreamSource("rast", ["twitch"]).platforms == ("twitch",)
     assert StreamSource("rast", ["vk", "kick"]).platforms == ("kick",)          # неизвестные — пропускаем
     assert StreamSource("rast", []).platforms == ("kick",)
+
+
+def test_stop_process_does_not_hang_on_unread_pipe():
+    """03.12: стрим оборвался посреди кадра, в трубе осталось >128 КБ — чтение встало на паузу, и proc.wait()
+    после kill ждал вечно: копировщик час ничего не видел. stop_process дочитывает трубу и всегда возвращается."""
+    import sys
+
+    async def go():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import sys,time; sys.stdout.buffer.write(b'x'*300_000); sys.stdout.flush(); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE)
+        await asyncio.sleep(0.5)
+        await asyncio.wait_for(stream.stop_process(proc), 5)
+        return proc.returncode
+
+    assert asyncio.run(go()) is not None
