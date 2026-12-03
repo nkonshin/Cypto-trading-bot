@@ -222,3 +222,28 @@ def test_stale_tp_without_known_price_is_not_guessed():
     with pytest.raises(PartialStops):
         asyncio.run(ccxt_adapter(ex).replace_stops(BTC, "short", 0.001, 52000.0, 53341.6, ["old_sl"], old_tp=None))
     assert "resized_tp" not in ex.cancelled
+
+
+def test_copy_closed_by_hand_then_rast_closes_no_stale_offer():
+    """03.12: Никита закрыл копию руками раньше Раста. Раст закрыл — бот предлагал «Закрыть твою копию?» и
+    продолжал считать её своей: следующий LONG Раста он принял бы за «копия разошлась» и не скопировал."""
+    ad = Recorder()
+    c = Copier(ad, max_leverage=125)
+    key = ("BTCUSDT", "short")
+    asyncio.run(c.on_event(Event("open", "BTCUSDT", None, his(), side="short"), 0.5))
+    ad.hpos.pop((BTC, "short"))                                  # закрыл руками на бирже
+    msgs = asyncio.run(c.on_event(Event("close", "BTCUSDT", his(), None, side="short"), None, auto=False))
+    assert key not in c.syms and not any(m.buttons for m in msgs)
+    assert any("уже закрыта" in m.text for m in msgs)
+
+
+def test_stale_copy_does_not_block_next_open():
+    ad = Recorder()
+    c = Copier(ad, max_leverage=125)
+    key = ("BTCUSDT", "short")
+    asyncio.run(c.on_event(Event("open", "BTCUSDT", None, his(), side="short"), 0.5))
+    ad.hpos.pop((BTC, "short"))                                  # закрылась на бирже, Раст ещё держал
+    # бот пропустил его закрытие (не видел панель) — Раст открыл новую
+    msgs = asyncio.run(c.on_event(Event("open", "BTCUSDT", None, his(size=0.2), side="short"), 0.5))
+    assert c.managed(key) and c.syms[key].expected == 0.1 and ad.hpos[(BTC, "short")] == 0.1
+    assert any("уже закрыта" in m.text for m in msgs)

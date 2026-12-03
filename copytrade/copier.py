@@ -443,7 +443,36 @@ class Copier:
         return f"у тебя будет {p.side.upper()} {qty(p.symbol, amt, px)}{margin} (k={k:.3f})"
 
     # ---------- события ----------
+    async def _gone_on_exchange(self, key: tuple) -> bool:
+        """Копии на бирже уже нет (сработал её стоп/тейк или Никита закрыл руками). Ошибка запроса — «не знаю»."""
+        info = self.ex.market(key[0])
+        if info is None:
+            return False
+        try:
+            _, amt = await self.ex.position(info.symbol, key[1])
+        except Exception as e:
+            log.warning("position %s: %r", key, e)
+            return False
+        return amt < info.min_amount
+
     async def on_event(self, ev: Event, k: Optional[float], auto: bool = True) -> list:
+        key = ev.key
+        s, a, b = ev.symbol, ev.before, ev.after
+        pre = []
+        # закрытие в автомате не проверяем заранее (+0.4 с): _close сам видит, что закрывать нечего
+        check = ev.kind == "open" or (ev.kind == "close" and not auto)
+        if check and self.managed(key) and await self._gone_on_exchange(key):
+            # 03.12: копию закрыли руками раньше Раста — без этого бот предлагал закрыть пустое, а следующий его
+            # вход в ту же сторону принял бы за «копия разошлась» и не скопировал
+            self.syms.pop(key, None)
+            self._drop_offers(key)
+            note = f"Твоя копия {kname(key)} на бирже уже закрыта (стоп, тейк или вручную) — убрал её из учёта."
+            if ev.kind == "close":
+                return [self._m(f"Раст закрыл {kname(key)}.{await self._result_text(a)} {note}")]
+            pre = [self._m(note)]
+        return pre + await self._on_event(ev, k, auto)
+
+    async def _on_event(self, ev: Event, k: Optional[float], auto: bool) -> list:
         key = ev.key
         s, a, b = ev.symbol, ev.before, ev.after
         st = self.syms.get(key)
@@ -616,8 +645,9 @@ class Copier:
             return []
         head = f"Закрываю копию {kname(key)}" if manual else f"Раст закрыл {kname(key)}"
         try:
-            await self.ex.cancel_stops(info.symbol, st.stop_ids)
-            side, amt = await self.ex.position(info.symbol, st.side)
+            # снять стопы и узнать объём — одновременно (каждое ~0.3–0.4 с), потом закрытие по рынку
+            _, (side, amt) = await asyncio.gather(self.ex.cancel_stops(info.symbol, st.stop_ids),
+                                                  self.ex.position(info.symbol, st.side))
             fill = None
             if amt > 0:
                 fill = await self.ex.market_order(info.symbol, "sell" if side == "long" else "buy", amt, True, side)
