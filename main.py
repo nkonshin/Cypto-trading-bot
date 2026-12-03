@@ -411,18 +411,23 @@ async def run_with_telegram(engine: TradingEngine) -> None:
         await app.updater.start_polling()
         logger.info("Telegram бот запущен")
 
-        # Запускаем Paper Trader
+        # Запускаем Paper Trader (состояние счетов грузится всегда — его показывает меню)
         await paper_trader.start()
-        paper_task = asyncio.create_task(paper_trader.run(), name="paper_trader")
-        logger.info("Paper Trader запущен параллельно")
+        paper_task = monitor_task = None
+        if os.environ.get("PAPER_TRADER_OFF", "").strip().lower() in ("1", "true", "yes"):
+            # 03.12.2026: Никита копирует Раста вручную, сигналы демо-счетов мешают. Вернуть — убрать строку из .env
+            logger.info("Paper Trader и health monitor на паузе (PAPER_TRADER_OFF): сигналов нет, работает /copy")
+        else:
+            paper_task = asyncio.create_task(paper_trader.run(), name="paper_trader")
+            logger.info("Paper Trader запущен параллельно")
 
-        # Health monitor: раз в час проверяет Telegram API + аккаунты, шлёт алерт админу
-        # с очередью на случай отвала канала (см. pending_alerts в БД)
-        monitor_task = asyncio.create_task(
-            _health_monitor_loop(paper_trader, paper_db, app, notify_user, main_user_id),
-            name="health_monitor",
-        )
-        logger.info("Health monitor запущен (раз в час, с очередью pending_alerts)")
+            # Health monitor: раз в час проверяет Telegram API + аккаунты, шлёт алерт админу
+            # с очередью на случай отвала канала (см. pending_alerts в БД)
+            monitor_task = asyncio.create_task(
+                _health_monitor_loop(paper_trader, paper_db, app, notify_user, main_user_id),
+                name="health_monitor",
+            )
+            logger.info("Health monitor запущен (раз в час, с очередью pending_alerts)")
 
         try:
             while engine._running:
@@ -431,8 +436,9 @@ async def run_with_telegram(engine: TradingEngine) -> None:
             logger.info("Получен сигнал остановки")
         finally:
             await paper_trader.stop()
-            paper_task.cancel()
-            monitor_task.cancel()
+            for task in (paper_task, monitor_task):
+                if task is not None:
+                    task.cancel()
             await paper_db.close()
             await app.updater.stop()
             await app.stop()
