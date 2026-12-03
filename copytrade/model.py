@@ -59,6 +59,7 @@ class Reading:
     balance: Optional[float] = None
     reason: str = ""
     ts: float = 0.0
+    tpsl_unread: bool = False    # строка TP/SL с ценами видна, но не сошлась по суммам — перечитать скоро
 
 
 @dataclass(frozen=True)

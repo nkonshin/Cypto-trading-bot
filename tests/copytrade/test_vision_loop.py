@@ -30,7 +30,8 @@ class FakeReader:
     def read(self, frame, with_balance=False, known=None):
         self.calls.append((frame, with_balance))
         r = self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
-        return Reading(r.ok, r.positions, r.n_tab, 458.48 if with_balance else None, r.reason, 0.0)
+        return Reading(r.ok, r.positions, r.n_tab, 458.48 if with_balance else None, r.reason, 0.0,
+                       tpsl_unread=r.tpsl_unread)
 
 
 class FakeDetector:
@@ -159,3 +160,27 @@ def test_stop_rereads_end_after_window(make_app):
     feed(app, [("a", 1000.0), ("a", 1000.5)])
     feed(app, [("a", 1000.5 + i) for i in range(1, 45)])
     assert len(app.reader.calls) <= 1 + 16                      # ≤ 30 с по разу в 2 с, дальше — только контроль
+
+
+def test_visible_but_unverified_stops_are_reread_every_2s(make_app):
+    """03.12: SL Раста 54 650 читался как 54 450 — строка видна, но не сходится. Бот считал «стопов нет» и
+    перечитывал раз в минуту (верное чтение пришло через 14 мин). Теперь — раз в 2 с, пока не сойдётся."""
+    no_stops = Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8, None, None, True)       # «стопов нет»
+    unread = Reading(True, (Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8),), 1, tpsl_unread=True)
+    with_stops = Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8, 52950.0, 54650.0, True)
+    app = make_app(Reading(True, (no_stops,), 1), unread, unread, Reading(True, (with_stops,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.5)])                    # базовая линия: стопов нет
+    feed(app, [("b", 1100.0)])                                   # Раст поставил стопы — строка не сошлась
+    feed(app, [("b", 1100.0 + i * 0.5) for i in range(1, 12)])   # 5.5 с той же картинки
+    assert len(app.reader.calls) >= 4
+    assert app.tracker.confirmed[("BTCUSDT", "short")].sl == 54650.0
+
+
+def test_naked_alert_says_unread_not_no_stops(make_app):
+    from copytrade.main import App
+    no_stops = Pos("BTCUSDT", "short", 0.05, 54131.6, 46.8, 54280.8, None, None, True)
+    app = make_app(Reading(True, (no_stops,), 1))
+    feed(app, [("a", 1000.0), ("a", 1000.5)])
+    app.tracker.last_reading = Reading(True, (no_stops,), 1, tpsl_unread=True)
+    (p,) = app.rast_for_alerts().values()
+    assert not p.tpsl_known                                      # «строку TP/SL не прочитал», а не «стопов нет»

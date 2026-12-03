@@ -106,6 +106,11 @@ def _amount_ok(price: float, avg: float, size: float, cands: list) -> bool:
     return any(abs(c - expected) <= max(0.05, expected * 0.003) for c in cands)
 
 
+def tpsl_text_seen(text: str) -> bool:
+    """В тексте есть «цена(сумма)» — это строка TP/SL со стопами, а не кнопки и не чужой текст."""
+    return bool(_PRICE_AMOUNT.search(norm(text).replace(" ", "")))
+
+
 def tpsl_verdicts(text: str, mark: Optional[float], avg: Optional[float], size: Optional[float]) -> dict:
     """Сверка каждой цены TP/SL с её суммой в скобках: сумма = |цена − средняя| × объём (BitBase пишет ровно её:
     «60,600.0($189.62)» при SHORT 0.2 по 59 651.9). → {цена: "ok" | "bad" | "unknown"}.

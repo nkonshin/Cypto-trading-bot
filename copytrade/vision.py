@@ -1,6 +1,7 @@
 """Распознавание кадра стрима: вырезки → RapidOCR → разбор → Reading. Плюс детектор изменений панели."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import time
@@ -12,7 +13,8 @@ import numpy as np
 
 from copytrade.model import Box, Pos, Reading
 from copytrade.parse import (find_cards, parse_balance, parse_card, parse_card_cut, parse_form, parse_number,
-                             parse_tab, parse_tpsl, tpsl_fix, tpsl_lone, tpsl_verdicts, valid_tpsl, vote)
+                             parse_tab, parse_tpsl, tpsl_fix, tpsl_lone, tpsl_text_seen, tpsl_verdicts, valid_tpsl,
+                             vote)
 
 # Следующая карточка ищется в окне под строкой монеты предыдущей: её строка монеты на +124 (у позиции без
 # стопов нет строки TP/SL — карточка короче) или на +149 (со строкой TP/SL).
@@ -222,6 +224,43 @@ def side_by_color(frame: np.ndarray, x: int, y: int, w: int = 40, h: int = 11) -
 FORM_TTL = 60.0   # форма ордера меняется редко — читаем её не чаще раза в минуту (экономия CPU)
 
 
+ALT_MIN_P = 0.01       # вторая гипотеза сети по цифре берётся в перебор, если её вероятность не меньше
+ALT_MAX_POS = 6        # позиций с заменами — не больше (вариантов до 2^6)
+ALT_MARGIN = 5.0       # самый вероятный сошедшийся вариант должен быть вероятнее другого сошедшегося хотя бы во столько
+_DIGITS = frozenset("0123456789")
+
+
+def ctc_alternatives(P: np.ndarray, chars, min_p: float = ALT_MIN_P, max_pos: int = ALT_MAX_POS) -> list:
+    """Варианты строки по выходу CTC-распознавателя (T×C вероятностей, класс 0 — пусто): жадное чтение плюс
+    замены цифры на другую цифру там, где сеть дала ей заметную вероятность (03.12: на месте «6» в SL 54 650 —
+    «4» 0.937, «6» 0.033). → [(текст, log-вероятность выбранных символов)], самый вероятный первым."""
+    am = P.argmax(axis=1)
+    pos, prev = [], 0
+    for t in range(P.shape[0]):
+        c = int(am[t])
+        if c != 0 and c != prev:
+            ch = chars[c]
+            opts = [(ch, float(P[t, c]))]
+            if ch in _DIGITS:
+                for j in np.argsort(-P[t])[:6]:
+                    cj = chars[int(j)]
+                    if int(j) != c and cj in _DIGITS and P[t, j] >= min_p:
+                        opts.append((cj, float(P[t, j])))
+            pos.append(opts)
+        prev = c
+    alts = sorted((i for i, o in enumerate(pos) if len(o) > 1), key=lambda i: -pos[i][1][1])[:max_pos]
+    out = []
+    for combo in range(1 << len(alts)):
+        pick = {i: 1 for b, i in enumerate(alts) if combo >> b & 1}
+        text, logp = "", 0.0
+        for i, opts in enumerate(pos):
+            ch, p = opts[pick.get(i, 0)] if pick.get(i, 0) < len(opts) else opts[0]
+            text += ch
+            logp += math.log(max(p, 1e-9))
+        out.append((text, logp))
+    return sorted(out, key=lambda t: -t[1])
+
+
 class PanelReader:
     def __init__(self, ocr=None):
         if ocr is None:
@@ -235,6 +274,9 @@ class PanelReader:
         self.tpsl = TWITCH.tpsl
         self._form = (None, None)
         self._form_at = 0.0
+        self._last_ocr = (None, None)  # (картинка, ответ OCR) последнего ocr_boxes — для разбора вариантов
+        self.tpsl_rects = []           # прямоугольник строки TP/SL каждой прочитанной позиции (None — не видна)
+        self.tpsl_unread = False
 
     def form(self, frame, force: bool = False):
         """(монета, плечо) из формы ордера, с кешем на FORM_TTL. На Kick формы с плечом не видно — (None, None),
@@ -249,7 +291,9 @@ class PanelReader:
 
     def ocr_boxes(self, frame: np.ndarray, rect, scale: int) -> list:
         x, y, w, h = (int(v) for v in rect)
-        res, _ = self.ocr(_prep(frame[max(0, y):y + h, max(0, x):x + w], scale), use_cls=False)
+        img = _prep(frame[max(0, y):y + h, max(0, x):x + w], scale)
+        res, _ = self.ocr(img, use_cls=False)
+        self._last_ocr = (img, res)
         out = []
         for pts, text, conf in res or []:
             xs = [p[0] for p in pts]
@@ -316,6 +360,7 @@ class PanelReader:
         known = parsed is not None
         if known:
             tp, sl = parsed
+        self.tpsl_rects.append((cx + dx, cy + sym_box.y + dy, tw, th))
         return Pos(pos.symbol, side, pos.size, pos.avg, pos.margin, pos.mark, tp, sl, known, pos.lev), ""
 
     def _read_tpsl(self, frame, rect, side, mark, avg=None, size=None):
@@ -325,11 +370,12 @@ class PanelReader:
           чтение отбрасывается: 01.12 «60,600.0($189.62)» дважды прочиталось как «60,400», и бот переставлял стоп.
         • Иначе уверенное чтение (conf ≥ 0.75) или два совпавших чтения в разных масштабах (на Kick у верно
           прочитанной строки уверенность 0.71–0.81)."""
-        reads = []
+        reads, seen = [], False
         x, y, w, h = rect
         for i, (sc, dy) in enumerate(TPSL_TRIES):
             tb = self.ocr_boxes(frame, (x, y + dy, w, h), sc)
             text = " ".join(b.text for b in sorted(tb, key=lambda b: b.x))
+            seen = seen or tpsl_text_seen(text)
             if i == 0 and all(r.search(text) for r in _BUTTONS):
                 self.last_tpsl = ["строки TP/SL нет"]
                 return None, None
@@ -351,6 +397,12 @@ class PanelReader:
                 elif checks and all(c == "ok" for c in checks):
                     self.last_tpsl = reads + [parsed]
                     return parsed
+            if parsed is None and tpsl_text_seen(text):
+                # цена не сошлась с суммой: вторые гипотезы сети по цифрам — какая-то из них сходится
+                alt = self._alt_tpsl(side, mark, avg, size)
+                if alt is not None:
+                    self.last_tpsl = reads + [("варианты", alt)]
+                    return alt
             if i == 0 and parsed is not None and all(b.conf >= 0.75 for b in tb):
                 self.last_tpsl = [parsed]
                 return parsed
@@ -360,7 +412,55 @@ class PanelReader:
                 self.last_tpsl = reads
                 return agreed[0]
         self.last_tpsl = reads
+        self.tpsl_unread = self.tpsl_unread or seen     # стопы у Раста есть, но не сошлись — перечитать скоро
         return None
+
+    def _rec_probs(self, img, pts):
+        """Выход распознавателя RapidOCR по одному найденному куску: вероятности символов по шагам (T×C)."""
+        rec = self.ocr.text_rec
+        crop = self.ocr.get_crop_img_list(img, [np.array(pts, np.float32)])[0]
+        orig, got = rec.postprocess_op, {}
+
+        class Capture:
+            def __call__(self, preds, *a, **kw):
+                got["p"] = preds
+                return orig(preds, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(orig, name)
+        rec.postprocess_op = Capture()
+        try:
+            rec([crop])
+        finally:
+            rec.postprocess_op = orig
+        return got["p"][0], orig.character
+
+    def _alt_tpsl(self, side, mark, avg, size):
+        """Варианты строки TP/SL из вероятностей сети (ctc_alternatives): берётся самый вероятный вариант, где
+        каждая цена сошлась со своей суммой в скобках. Два разных сошедшихся варианта близки по вероятности
+        (меньше чем в ALT_MARGIN раз) — не угадываем: None."""
+        img, res = self._last_ocr
+        if not (avg and size) or img is None or not res or len(res) != 1:
+            return None
+        try:
+            P, chars = self._rec_probs(img, res[0][0])
+        except Exception:                       # другой OCR (тесты) или сбой — без вариантов
+            return None
+        verified = {}
+        for text, logp in ctc_alternatives(P, chars):
+            parsed = parse_tpsl(text, mark)
+            if parsed is None or parsed == (None, None) or not valid_tpsl(side, mark, *parsed):
+                continue
+            verdict = tpsl_verdicts(text, mark, avg, size)
+            checks = [verdict.get(v, "unknown") for v in parsed if v is not None]
+            if checks and all(c == "ok" for c in checks):
+                verified.setdefault(parsed, logp)
+        if not verified:
+            return None
+        best = sorted(verified.items(), key=lambda kv: -kv[1])
+        if len(best) > 1 and best[0][1] - best[1][1] < math.log(ALT_MARGIN):
+            return None
+        return best[0][0]
 
     def _read_cut_card(self, frame, cx, cy, boxes, sym_box, symbol, known=None):
         """Карточка, обрезанная снизу (Kick: последняя позиция уходит под нижнее меню приложения). Видны монета,
@@ -384,11 +484,13 @@ class PanelReader:
             if pos is None:
                 return None, why
         same = k is not None and abs(pos.size - k.size) < 1e-9
+        self.tpsl_rects.append(None)
         return Pos(symbol, side, pos.size, k.avg if same else None, pos.margin,
                    lev=k.leverage if k is not None else None), ""
 
     def read(self, frame: np.ndarray, with_balance: bool = False, known: dict = None) -> Reading:
         now = time.time()
+        self.tpsl_rects, self.tpsl_unread = [], False
         G = geometry(frame)
         L, frame = G.layout, G.frame
         self.layout, self.scale, self.tpsl = L, G.scale, G.tpsl
@@ -441,7 +543,7 @@ class PanelReader:
             positions.append(p)
         if len({(p.symbol, p.side) for p in positions}) != len(positions):
             return Reading(False, (), n, balance, "две карточки с одной и той же позицией", now)
-        return Reading(True, tuple(positions), n, balance, "", now)
+        return Reading(True, tuple(positions), n, balance, "", now, tpsl_unread=self.tpsl_unread)
 
 
 class ChangeDetector:

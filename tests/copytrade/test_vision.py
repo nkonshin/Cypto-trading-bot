@@ -281,3 +281,57 @@ def test_kick_sl_six_read_as_four_corrected_by_amount(reader):
     (p,) = r.positions
     assert (p.side, p.size, p.avg) == ("short", 0.05, 54131.6)
     assert p.tpsl_known and (p.tp, p.sl) == (52950.0, 54650.0)
+
+
+def test_kick_sl_digit_fixed_by_network_second_guess(reader, monkeypatch):
+    """Без правила 4↔6: на месте «6» сеть даёт «4» (0.937) и вторым — «6» (0.033). Перебор вторых гипотез по
+    цифрам находит вариант, где обе цены сошлись со своими суммами."""
+    from copytrade import vision
+    monkeypatch.setattr(vision, "tpsl_fix", lambda *a, **k: {})
+    r = reader.read(cv2.imread(os.path.join(FX, "kick_short005_sl54650_read_as_54450.jpg")))
+    assert r.ok, r.reason
+    (p,) = r.positions
+    assert p.tpsl_known and (p.tp, p.sl) == (52950.0, 54650.0)
+
+
+def _probs(seq, chars):
+    """Матрица CTC: на каждый символ — шаг с распределением {символ: p}, между символами — пустой шаг."""
+    import numpy as np
+    idx = {c: i for i, c in enumerate(chars)}
+    rows = []
+    for dist in seq:
+        row = np.full(len(chars), 1e-6)
+        for c, p in dist.items():
+            row[idx[c]] = p
+        rows.append(row)
+        blank = np.full(len(chars), 1e-6)
+        blank[0] = 0.99
+        rows.append(blank)
+    return np.array(rows)
+
+
+def test_ctc_alternatives_swap_digits_by_probability():
+    from copytrade.vision import ctc_alternatives
+    chars = ["blank"] + list("0123456789,.()$/")
+    P = _probs([{"5": .99}, {"4": .93, "6": .05}, {",": .99}, {"1": .6, "7": .3}], chars)
+    alts = ctc_alternatives(P, chars)
+    texts = [t for t, _ in alts]
+    assert texts[0] == "54,1" and set(texts) == {"54,1", "56,1", "54,7", "56,7"}
+    assert texts.index("54,7") < texts.index("56,1")             # 0.3 вероятнее 0.05
+
+
+def test_two_different_verified_variants_close_in_probability_are_not_guessed(reader, monkeypatch):
+    """Сошлись два разных варианта (цена+сумма) с близкой вероятностью — не выбираем наугад."""
+    from copytrade import vision
+    chars = ["blank"] + list("0123456789,.()$/")
+    # «54,450.0($15.92)» и «54,650.0($25.92)» — оба сходятся при SHORT 0.05 по 54 131.6
+    seq = [{c: .99} for c in "52,950.0($59.08)/54,"] + [{"4": .5, "6": .45}] + [{c: .99} for c in "50.0($"] + \
+          [{"1": .5, "2": .45}] + [{c: .99} for c in "5.92)"]
+    P = _probs(seq, chars)
+    monkeypatch.setattr(reader, "_rec_probs", lambda img, pts: (P, chars))
+    reader._last_ocr = ("img", [([[0, 0]] * 4, "x", 0.9)])
+    assert reader._alt_tpsl("short", 54280.8, 54131.6, 0.05) is None
+    seq[20] = {"4": .9, "6": .02}                                 # «6» сильно менее вероятна — берём «4»+«1»
+    P = _probs(seq, chars)
+    monkeypatch.setattr(reader, "_rec_probs", lambda img, pts: (P, chars))
+    assert reader._alt_tpsl("short", 54280.8, 54131.6, 0.05) == (52950.0, 54450.0)

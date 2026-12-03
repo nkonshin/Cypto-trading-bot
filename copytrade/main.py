@@ -36,6 +36,9 @@ START_EVERY = 2.0             # панели ещё ни разу не виде�
 # контроля через минуту (03.12: SL Раста узнали только через 60 с). У нижних карточек Kick TP/SL не видно вовсе —
 # поэтому окно ограничено.
 TPSL_RETRY, TPSL_WINDOW = 2.0, 30.0
+# Строка TP/SL с ценами видна, но не сошлась по суммам (03.12: SL 54 650 читался как 54 450 — бот считал, что
+# стопов нет, и перечитывал раз в минуту; верное чтение пришло через 14 мин): раз в 2 с первые 2 мин, потом раз в 5 с.
+UNREAD_FAST, UNREAD_SLOW = 120.0, 5.0
 HIS_BALANCE_MAX_AGE = 15 * 60
 EQUITY_EVERY, EQUITY_FRESH = 15, 30   # наш баланс BingX — в фоне раз в 15 с; в момент сделки годен, если моложе 30 с
 ALERT_AFTER = 180
@@ -130,6 +133,7 @@ class App:
         self.frame_ready = asyncio.Event()
         self.read_t = 0.0                          # когда пришёл кадр, прочитанный последним
         self.tpsl_until = 0.0                      # до какого времени дочитывать неизвестные TP/SL
+        self.unread_since = 0.0                    # с какого кадра строка TP/SL видна, но не сходится
         self.blind_alerted = False
         self.blind_alert_at = 0.0
         self.offline_alerted = False
@@ -165,6 +169,14 @@ class App:
 
     def rast_now(self) -> dict:
         return dict(self.tracker.confirmed or {})
+
+    def rast_for_alerts(self) -> dict:
+        """Для сторожа «копия без стопа»: строка TP/SL видна, но не сошлась — стопы у Раста есть, просто не
+        прочитаны (03.12 сторож писал «у Раста стопов нет», хотя SL 54 650 стоял)."""
+        lr, rast = self.tracker.last_reading, self.rast_now()
+        if lr is not None and lr.ok and lr.tpsl_unread:
+            rast = {k: replace(p, tpsl_known=False, tp=None, sl=None) for k, p in rast.items()}
+        return rast
 
     # ---------- режимы ----------
     async def set_mode(self, mode: str) -> None:
@@ -287,9 +299,11 @@ class App:
                 await self._apply(t.update(replace(t.last_reading, ts=now)), t.last_reading)
             return
         stops_unknown = any(not p.tpsl_known for p in (t.confirmed or {}).values())
+        unread = ok and t.last_reading.tpsl_unread
+        retry = TPSL_RETRY if not unread or now - self.unread_since < UNREAD_FAST else UNREAD_SLOW
         why = ("изменение" if changed else
                "старт" if t.confirmed is None and now - self.last_ocr >= START_EVERY else
-               "стопы" if stops_unknown and now < self.tpsl_until and now - self.last_ocr >= TPSL_RETRY else
+               "стопы" if (unread or (stops_unknown and now < self.tpsl_until)) and now - self.last_ocr >= retry else
                "контроль" if now - self.last_ocr > (HEARTBEAT_OK if ok else HEARTBEAT_BLIND) else "")
         if not why:
             return
@@ -305,6 +319,10 @@ class App:
         self.detector.remember(frame)
         if reading.balance:
             self.his_balance, self.last_balance = reading.balance, now
+        if reading.ok and reading.tpsl_unread:
+            self.unread_since = self.unread_since or now
+        elif reading.ok:
+            self.unread_since = 0.0
         self.frame = frame
         await self._apply(t.update(reading), reading)
 
@@ -538,7 +556,7 @@ class App:
             await self.refresh_prices()
             await self.refresh_exchange()
             if self.copier:
-                await self._send(self.copier.naked_alerts(self.rast_now(), time.time()))
+                await self._send(self.copier.naked_alerts(self.rast_for_alerts(), time.time()))
             for _ in range(20):
                 if time.time() - self.equity_at > EQUITY_EVERY:
                     await self.refresh_equity()
