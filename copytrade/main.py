@@ -33,6 +33,7 @@ HEARTBEAT_OK, HEARTBEAT_BLIND, BALANCE_EVERY = 60, 20, 60
 CONFIRM_GAP = 0.4
 START_EVERY = 2.0             # панели ещё ни разу не видели — читать не чаще (кадров 5 в секунду)
 HIS_BALANCE_MAX_AGE = 15 * 60
+EQUITY_EVERY, EQUITY_FRESH = 15, 30   # наш баланс BingX — в фоне раз в 15 с; в момент сделки годен, если моложе 30 с
 ALERT_AFTER = 180
 BLIND_REMIND = 30 * 60        # панель не видна, а стрим идёт — напоминать каждые 30 мин (02.12 бот молча слеп двое суток)
 PAUSE_REMIND_EVERY = 3 * 3600
@@ -65,9 +66,12 @@ def dur(seconds: float) -> str:
 
 
 class Notifier:
+    """Сообщения в Telegram через одно постоянное соединение (новое на каждое сообщение — +0.2–0.4 с на TLS)."""
+
     def __init__(self):
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
         self.chat = main_user_id()
+        self.session: Optional[aiohttp.ClientSession] = None
 
     async def send(self, msg) -> None:
         msg = msg if isinstance(msg, Msg) else Msg(str(msg))
@@ -77,12 +81,20 @@ class Notifier:
         body = {"chat_id": self.chat, "text": "📡 " + msg.text, "disable_web_page_preview": True}
         if msg.buttons:
             body["reply_markup"] = {"inline_keyboard": keyboard_rows(msg.buttons)}
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15),
-                                             connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())) as s:
-                await s.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body)
-        except Exception as e:
-            log.warning("telegram: %r", e)
+        for attempt in (1, 2):
+            try:
+                if self.session is None or self.session.closed:
+                    self.session = aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=15),
+                        connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver()))
+                async with self.session.post(f"https://api.telegram.org/bot{self.token}/sendMessage", json=body) as r:
+                    await r.read()
+                return
+            except Exception as e:
+                log.warning("telegram (попытка %d): %r", attempt, e)
+                if self.session is not None:
+                    await self.session.close()
+                self.session = None
 
 
 def is_paused(s: dict, now: Optional[float] = None) -> bool:
@@ -106,6 +118,7 @@ class App:
         self.last_balance = 0.0
         self.his_balance = None
         self.our_equity = None
+        self.equity_at = 0.0
         self.prices: dict = {}             # монета -> цена BingX (для PnL Раста в /copy)
         self.exch_pos: dict = {}           # (монета, сторона) -> позиция на бирже: вход, PnL (для статуса)
         self.latest, self.latest_t = None, 0.0     # последний кадр со стрима (для «📸 Кадр»)
@@ -131,11 +144,15 @@ class App:
         """Наш баланс / его баланс × множитель — в момент сделки."""
         if not self.his_balance or time.time() - self.last_balance > HIS_BALANCE_MAX_AGE:
             return None
-        try:
-            ours = (await self.adapter.balance())[0] if self.adapter else None
-        except Exception as e:
-            log.warning("balance: %r", e)
-            ours = self.our_equity
+        if self.our_equity and time.time() - self.equity_at < EQUITY_FRESH:
+            ours = self.our_equity                       # свежий из фона: без запроса (~0.4 с) в момент сделки
+        else:
+            try:
+                ours = (await self.adapter.balance())[0] if self.adapter else None
+                self.equity_at = time.time()
+            except Exception as e:
+                log.warning("balance: %r", e)
+                ours = self.our_equity
         if not ours:
             return None
         self.our_equity = ours
@@ -151,7 +168,7 @@ class App:
                 await self.adapter.close()
             except Exception:
                 pass
-        self.adapter, self.copier, self.our_equity = None, None, None
+        self.adapter, self.copier, self.our_equity, self.equity_at = None, None, None, 0.0
         self.exch_pos = {}
         if mode in ("demo", "live") and not (os.environ.get("BINGX_API_KEY") and os.environ.get("BINGX_API_SECRET")):
             await self.tg.send(f"Режим {mode} не включён: нет BINGX_API_KEY/BINGX_API_SECRET в .env. Остаюсь в notify.")
@@ -423,7 +440,7 @@ class App:
                 await self.apply_settings()
             except Exception:
                 log.exception("settings")
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.3)          # нажатие кнопки в боте доходит сюда через файл настроек
 
     async def watchdog_loop(self) -> None:
         while True:
@@ -452,6 +469,14 @@ class App:
                 self.offline_alerted = True
                 await self.tg.send(f"Стрим недоступен ({self.source.last_error}). Ничего не делаю.")
             await asyncio.sleep(10)
+
+    async def refresh_equity(self) -> None:
+        try:
+            if self.adapter is not None:
+                self.our_equity = (await self.adapter.balance())[0]
+                self.equity_at = time.time()
+        except Exception as e:
+            log.warning("balance: %r", e)
 
     async def refresh_prices(self) -> None:
         if self.adapter is None:
@@ -497,16 +522,14 @@ class App:
 
     async def status_loop(self) -> None:
         while True:
-            try:
-                if self.adapter is not None:
-                    self.our_equity = (await self.adapter.balance())[0]
-            except Exception as e:
-                log.warning("balance: %r", e)
+            await self.refresh_equity()
             await self.refresh_prices()
             await self.refresh_exchange()
             if self.copier:
                 await self._send(self.copier.naked_alerts(self.rast_now(), time.time()))
             for _ in range(20):
+                if time.time() - self.equity_at > EQUITY_EVERY:
+                    await self.refresh_equity()
                 if any(p.symbol not in self.prices for p in (self.tracker.confirmed or {}).values()):
                     await self.refresh_prices()          # новая монета у Раста — цена для PnL сразу, не через минуту
                 self.write_status()

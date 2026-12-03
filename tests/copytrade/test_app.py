@@ -301,3 +301,19 @@ def test_blind_reminder_every_30_min(app):
     asyncio.run(tick(now + 1900))
     assert app.tg.texts()[-1].startswith("⚠️ Всё ещё не вижу панель позиции Раста — уже 35 мин")
     assert m.dur(2 * 86400 + 3 * 3600) == "2 д 3 ч" and m.dur(3 * 3600 + 300) == "3 ч 05 мин"
+
+
+def test_k_uses_fresh_cached_equity_without_exchange_call(app):
+    """Баланс BingX обновляется в фоне каждые 15 с — в момент сделки отдельный запрос (~0.4 с) не нужен."""
+    calls = []
+
+    async def balance():
+        calls.append(1)
+        return 999.0, 999.0
+    app.adapter.balance = balance
+    app.our_equity, app.equity_at = 300.0, time.time()
+    k = asyncio.run(app.k_now())
+    assert not calls and k == pytest.approx(300.0 / 900.0 * float(app.settings["mult"]))
+    app.equity_at = time.time() - 120                      # устарел — спрашиваем биржу
+    asyncio.run(app.k_now())
+    assert calls

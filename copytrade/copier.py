@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -127,6 +128,7 @@ def key_str(key: tuple) -> str:
 
 NO_STOP_YET = ("⚠️ {} — копия пока БЕЗ СТОПА: {why}. Поставлю, как только прочитаю его стоп; если нужно "
                "сразу — /copy_sl <цена>.")
+LEV_TTL = 600          # с; плечо на (монету, сторону) не переставляем чаще — вдруг Никита менял его руками
 NAKED_AFTER = 120      # с; копия без стоп-ордеров дольше — громкое предупреждение (один раз, пока стопов нет)
 
 
@@ -143,6 +145,7 @@ class Copier:
         self.default_leverage = default_leverage
         self.max_leverage = max_leverage
         self.margin_frac = margin_frac
+        self._lev_set: dict = {}       # (биржевой символ, сторона) -> (плечо, когда ставили)
         self.auto_symbols = set(auto_symbols)
         self.syms: dict = {}           # (symbol, side) -> SymState (только наши копии)
         self.offers: dict = {}         # id -> Offer
@@ -575,18 +578,18 @@ class Copier:
                             f"{fmt(info.min_amount)}, пропускаю.")]
         try:
             # своя ручная позиция в ту же сторону (в one-way — в любую) слилась бы с копией: не смешиваем
-            own_side, own = await self.ex.position(info.symbol, p.side)
+            # три чтения разом (каждое ~0.3–0.4 с)
+            (own_side, own), px, (_, free) = await asyncio.gather(
+                self.ex.position(info.symbol, p.side), self.ex.price(info.symbol), self.ex.balance())
             if own > 0:
                 return [self._m(f"{his}\n→ у тебя уже есть своя позиция {(own_side or '').upper()} {p.symbol} "
                                 f"{fmt(own)}. Копию не открываю, чтобы не смешать с твоей.")]
-            px = await self.ex.price(info.symbol)
-            _, free = await self.ex.balance()
             amount, cut = fit_margin(amount, px, lev, free, info.step, self.margin_frac)
             if amount < info.min_amount:
                 return [self._m(f"{his}\n→ не хватает маржи (свободно {fmt(free)} USDT), пропускаю.")]
-            await self.ex.prepare(info.symbol, lev)
+            await self._prepare(info.symbol, lev, p.side)
             fill = await self.ex.market_order(info.symbol, "buy" if p.side == "long" else "sell", amount, False,
-                                              p.side)
+                                              p.side, ref_px=px)
         except Exception as e:
             log.exception("open %s", p.symbol)
             return [self._m(f"{his}\n→ ОШИБКА открытия: {e}")]
@@ -596,7 +599,7 @@ class Copier:
         msgs = [self._m(f"{his}\n→ открыл {p.side.upper()} {qty(p.symbol, amount, fill)} по ~{fmt(fill)} "
                         f"(k={k:.3f}, {lev}x), маржа ~${margin}{note}")]
         if p.tpsl_known and (p.tp or p.sl):
-            msgs += await self._tpsl(p)
+            msgs += await self._tpsl(p, fresh=True)          # только что открыли — сверка с биржей не нужна
         else:
             msgs.append(self._m(NO_STOP_YET.format(kname((p.symbol, p.side)), why=no_stop_reason(p))))
         return msgs
@@ -651,7 +654,8 @@ class Copier:
             add, cut = fit_margin(add, px, lev, free, info.step, self.margin_frac)
             if add < info.min_amount:
                 return [self._m(f"{head}\n→ не хватает маржи на добавку, пропускаю.")]
-            fill = await self.ex.market_order(info.symbol, "buy" if st.side == "long" else "sell", add, False, st.side)
+            fill = await self.ex.market_order(info.symbol, "buy" if st.side == "long" else "sell", add, False, st.side,
+                                              ref_px=px)
         except Exception as e:
             log.exception("add %s", key)
             return [self._m(f"{head}\n→ ОШИБКА добавки: {e}")]
@@ -685,7 +689,16 @@ class Copier:
             msgs += await self._tpsl(his, quiet=True, force=True)
         return msgs
 
-    async def _tpsl(self, p: Pos, quiet: bool = False, force: bool = False) -> list:
+    async def _prepare(self, sym: str, lev: int, side: str) -> None:
+        """Плечо ставится раз в LEV_TTL на (монету, сторону): при скальпе это минус 2–3 запроса на каждый вход."""
+        key = (sym, side)
+        done = self._lev_set.get(key)
+        if done and done[0] == lev and time.time() - done[1] < LEV_TTL:
+            return
+        await self.ex.prepare(sym, lev, side)
+        self._lev_set[key] = (lev, time.time())
+
+    async def _tpsl(self, p: Pos, quiet: bool = False, force: bool = False, fresh: bool = False) -> list:
         key = (p.symbol, p.side)
         info = self.ex.market(p.symbol)
         st = self.syms.get(key)
@@ -700,7 +713,7 @@ class Copier:
         if not force and (tp, sl) == (st.tp, st.sl) and st.stop_ids:
             return [self._m(note)] if note and not quiet else []
         try:
-            drift = await self._check_drift(key, info)
+            drift = None if fresh else await self._check_drift(key, info)
             if drift:
                 return [] if drift == "detached" else [self._m(drift)]
             await self.ex.cancel_stops(info.symbol, st.stop_ids)

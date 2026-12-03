@@ -1,6 +1,7 @@
 """Адаптеры биржи: BingX через ccxt (demo/live) и бумажный (режим уведомлений, тесты)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -91,11 +92,11 @@ class PaperAdapter:
         used = 0.0
         return self.equity, self.equity - used
 
-    async def prepare(self, sym: str, leverage: int) -> None:
+    async def prepare(self, sym: str, leverage: int, side: Optional[str] = None) -> None:
         self.orders.append(("prepare", sym, leverage))
 
     async def market_order(self, sym: str, side: str, amount: float, reduce_only: bool,
-                           pos_side: Optional[str] = None) -> float:
+                           pos_side: Optional[str] = None, ref_px: Optional[float] = None) -> float:
         px = await self.price(sym)
         if self.hedged:
             ps = pos_side or ("long" if side == "buy" else "short")
@@ -202,29 +203,39 @@ class CcxtAdapter:
     def _p(self, extra: dict) -> dict:
         return {**extra, "hedged": True} if self.hedged else extra
 
-    async def prepare(self, sym: str, leverage: int) -> None:
+    async def prepare(self, sym: str, leverage: int, side: Optional[str] = None) -> None:
+        """Изолированная маржа и плечо. В hedge — только для стороны копии: другую сторону может держать сам Никита."""
         try:
             await self.ex.set_margin_mode("isolated", sym)
         except Exception as e:   # уже isolated / есть позиция
             log.info("margin mode %s: %s", sym, e)
-        sides = ["LONG", "SHORT"] if self.hedged else ["BOTH"]
+        if not self.hedged:
+            sides = ["BOTH"]
+        else:
+            sides = [side.upper()] if side else ["LONG", "SHORT"]
         for s in sides:
             await self.ex.set_leverage(leverage, sym, {"side": s})
 
     async def market_order(self, sym: str, side: str, amount: float, reduce_only: bool,
-                           pos_side: Optional[str] = None) -> float:
+                           pos_side: Optional[str] = None, ref_px: Optional[float] = None) -> float:
+        """Цена исполнения; биржа её в ответе часто не пишет — тогда ref_px (уже известная цена), без лишнего запроса."""
         params = self._p({"reduceOnly": True} if reduce_only else {})
         o = await self.ex.create_order(sym, "market", side, amount, None, params)
-        return float(o.get("average") or o.get("price") or 0) or await self.price(sym)
+        return float(o.get("average") or o.get("price") or 0) or ref_px or await self.price(sym)
 
     async def set_stops(self, sym: str, pos_side: str, amount: float, tp, sl) -> list:
+        """TP и SL уходят на биржу одновременно (каждый запрос ~0.3 с). Не прошёл один — снимаю прошедший и
+        поднимаю ошибку: лучше «стопов нет» (сторож напомнит), чем ордер, о котором копировщик не знает."""
         close_side = "sell" if pos_side == "long" else "buy"
-        ids = []
-        for key, px in (("takeProfitPrice", tp), ("stopLossPrice", sl)):
-            if px:
-                o = await self.ex.create_order(sym, "market", close_side, amount, None,
-                                               self._p({key: px, "reduceOnly": True}))
-                ids.append(o["id"])
+        legs = [(key, px) for key, px in (("takeProfitPrice", tp), ("stopLossPrice", sl)) if px]
+        res = await asyncio.gather(*(self.ex.create_order(sym, "market", close_side, amount, None,
+                                                          self._p({key: px, "reduceOnly": True}))
+                                     for key, px in legs), return_exceptions=True)
+        ids = [r["id"] for r in res if not isinstance(r, BaseException)]
+        errors = [r for r in res if isinstance(r, BaseException)]
+        if errors:
+            await self.cancel_stops(sym, ids)
+            raise errors[0]
         return ids
 
     async def cancel_stops(self, sym: str, ids: list) -> None:
