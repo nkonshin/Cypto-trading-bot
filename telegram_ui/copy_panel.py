@@ -18,12 +18,49 @@ import html
 import logging
 import time
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup,
+                      MenuButtonCommands, Update)
 from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 
 from copytrade import shared
 from copytrade.copier import pnl_str
+
+# Кнопка «Меню» слева от поля ввода — только в чате Никиты: остальным пользователям бота команды копирования не видны.
+# Из меню команда уходит без параметров — такие команды отвечают подсказкой и кнопками.
+ADMIN_MENU = [
+    ("copy", "Панель копирования Раста"),
+    ("copy_status", "Коротко: позиции, PnL, k"),
+    ("copy_shot", "Кадр со стрима Раста"),
+    ("my_sl", "Правила стопа для моих позиций"),
+    ("copy_sl", "Свой SL для копии"),
+    ("copy_mult", "Множитель копий"),
+    ("copy_mode", "Режим: live / demo / notify / off"),
+    ("start", "Главное меню бота"),
+]
+
+
+async def set_admin_menu(bot, admin_id: int) -> None:
+    """Список команд в кнопке «Меню» — для чата админа (scope = его чат)."""
+    await bot.set_my_commands([BotCommand(c, d) for c, d in ADMIN_MENU], scope=BotCommandScopeChat(admin_id))
+    await bot.set_chat_menu_button(chat_id=admin_id, menu_button=MenuButtonCommands())
+
+
+def rules_view():
+    """Правила /my_sl из copier_data/own_rules.json: текст и кнопки «Снять»."""
+    rules = shared._read("own_rules.json").get("rules") or []
+    usage = ("Новое правило: /my_sl STRK 0.0361 0.035 — когда цена STRK дойдёт до 0.035, переставлю SL твоей "
+             "позиции на 0.0361 (тейк не трогаю). Если по монете и лонг, и шорт — добавь short или long.")
+    if not rules:
+        return "Правил для твоих позиций нет.\n\n" + usage, None
+    lines, rows = [], []
+    for r in rules:
+        sign = "≤" if r.get("side") == "short" else "≥"
+        lines.append(f"• {r['side'].upper()} {r['symbol']}: цена {sign} {r['trigger']:g} → SL {r['sl']:g}")
+        rows.append([InlineKeyboardButton(f"✖️ Снять {r['symbol'][:-4]} {r['side'].upper()}",
+                                          callback_data=f"copy:rule:off:{r['symbol']}")])
+    return "Правила для твоих позиций:\n" + "\n".join(lines) + "\n\n" + usage, InlineKeyboardMarkup(rows)
+
 
 MODE_NAMES = {"off": "выключено (только смотрю)", "notify": "уведомления без сделок",
               "demo": "демо-счёт BingX", "live": "ЖИВЫЕ ДЕНЬГИ BingX"}
@@ -375,9 +412,9 @@ class CopyPanel:
         usage = ("Формат: /my_sl STRK 0.0361 0.035 — когда цена STRK дойдёт до 0.035, переставлю SL твоей позиции "
                  "на 0.0361 (тейк не трогаю). Если по монете и лонг, и шорт — добавь short или long.\n"
                  "/my_sl — список правил, /my_sl off STRK — снять.")
-        if not args:
-            shared.add_command("own_sl", action="list")
-            await update.message.reply_text("Запросил список правил — придёт сообщением.")
+        if not args:                                 # из кнопки «Меню» команда приходит без параметров
+            text, markup = rules_view()
+            await update.message.reply_text(text, reply_markup=markup)
             return
         if args[0].lower() == "off":
             shared.add_command("own_sl", action="off", symbol=args[1] if len(args) > 1 else None)
@@ -404,7 +441,9 @@ class CopyPanel:
             if not 0.05 <= m <= 3:
                 raise ValueError
         except ValueError:
-            await update.message.reply_text("Формат: /copy_mult 1.2 (от 0.05 до 3; 1 — ровно в пропорции балансов)")
+            await update.message.reply_text(f"Множитель сейчас {shared.load_settings()['mult']}. "
+                                            "Поменять: /copy_mult 0.7 (от 0.05 до 3; 1 — ровно в пропорции балансов) "
+                                            "или кнопками ± в /copy.")
             return
         shared.save_settings(mult=round(m, 3))
         await update.message.reply_text(f"Множитель {round(m, 3)}. Действует на следующие открытия и добавки.\n\n"
@@ -452,6 +491,11 @@ class CopyPanel:
         if action == "shot":
             await q.answer("Беру кадр со стрима…")
             await self._send_shot(q.message)
+            return
+        if action == "rule" and len(parts) == 4 and parts[2] == "off":     # copy:rule:off:<монета>
+            shared.add_command("own_sl", action="off", symbol=parts[3])
+            await q.answer("Снимаю правило")
+            await self._edit(q, f"Снимаю правило {parts[3]} — подтверждение придёт сообщением.", None)
             return
         if action == "guard":                       # copy:guard:<монета>:<сторона>:no_add|sl_tighten:0|1
             what, val = parts[4], parts[5] == "1"

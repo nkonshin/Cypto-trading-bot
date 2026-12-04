@@ -410,6 +410,12 @@ async def run_with_telegram(engine: TradingEngine) -> None:
         await app.start()
         await app.updater.start_polling()
         logger.info("Telegram бот запущен")
+        if main_user_id:
+            try:                                         # кнопка «Меню» с командами копирования — только у админа
+                from telegram_ui.copy_panel import set_admin_menu
+                await set_admin_menu(app.bot, main_user_id)
+            except Exception as e:
+                logger.warning(f"Меню команд не выставлено: {e!r}")
 
         # Запускаем Paper Trader (состояние счетов грузится всегда — его показывает меню)
         await paper_trader.start()

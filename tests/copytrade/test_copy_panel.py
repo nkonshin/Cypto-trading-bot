@@ -403,3 +403,42 @@ def test_shot_retries_when_telegram_times_out(data_dir):
     msg = SimpleNamespace(reply_photo=AsyncMock(side_effect=TimedOut()), reply_text=AsyncMock())
     run(shot(msg))
     assert "Telegram не принял фото" in msg.reply_text.call_args[0][0]
+
+
+def test_my_sl_from_menu_shows_rules_with_remove_buttons():
+    """Из кнопки «Меню» /my_sl приходит без параметров: сразу список правил с кнопками «Снять» и пример."""
+    p = panel()
+    u, ctx = msg_update(ADMIN)
+    run(p.cmd_my_sl(u, ctx))
+    text = u.message.reply_text.call_args[0][0]
+    assert "Правил для твоих позиций нет" in text and "/my_sl STRK 0.0361 0.035" in text
+    shared._write("own_rules.json", {"rules": [
+        {"id": "a", "symbol": "STRKUSDT", "side": "short", "sl": 0.0361, "trigger": 0.035},
+        {"id": "b", "symbol": "NEARUSDT", "side": "long", "sl": 3.5, "trigger": 3.56}]})
+    u, ctx = msg_update(ADMIN)
+    run(p.cmd_my_sl(u, ctx))
+    text = u.message.reply_text.call_args[0][0]
+    markup = u.message.reply_text.call_args.kwargs["reply_markup"]
+    assert "SHORT STRKUSDT: цена ≤ 0.035 → SL 0.0361" in text and "LONG NEARUSDT: цена ≥ 3.56 → SL 3.5" in text
+    datas = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert datas == ["copy:rule:off:STRKUSDT", "copy:rule:off:NEARUSDT"]
+    u, ctx = cb_update(ADMIN, "copy:rule:off:NEARUSDT")
+    run(p.on_callback(u, ctx))
+    cmd = shared.load_settings()["commands"][-1]
+    assert (cmd["name"], cmd["action"], cmd["symbol"]) == ("own_sl", "off", "NEARUSDT")
+    # не админ — ничего
+    u, ctx = msg_update(FATHER)
+    run(p.cmd_my_sl(u, ctx))
+    u.message.reply_text.assert_not_called()
+
+
+def test_admin_menu_is_set_for_admin_chat_only():
+    from telegram import BotCommandScopeChat
+    from telegram_ui.copy_panel import ADMIN_MENU, set_admin_menu
+    bot = SimpleNamespace(set_my_commands=AsyncMock(), set_chat_menu_button=AsyncMock())
+    run(set_admin_menu(bot, ADMIN))
+    cmds = bot.set_my_commands.call_args[0][0]
+    assert [c.command for c in cmds] == [c for c, _ in ADMIN_MENU] and "my_sl" in [c.command for c in cmds]
+    scope = bot.set_my_commands.call_args.kwargs["scope"]
+    assert isinstance(scope, BotCommandScopeChat) and scope.chat_id == ADMIN
+    assert bot.set_chat_menu_button.call_args.kwargs["chat_id"] == ADMIN
