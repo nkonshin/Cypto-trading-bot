@@ -92,6 +92,8 @@ def mark_card(store: Store, b: Bundle, msg_id: int, now: Optional[float] = None)
 
 def start_naming(store: Store, bid: str) -> Bundle:
     b = store.load(bid)
+    if b is None or b.status not in ("collecting", "ready", "failed"):
+        raise ValueError("пачка уже отправлена или отменена")
     b.status = "naming"
     store.save(b)
     return b
@@ -173,7 +175,8 @@ def _line(i: Item) -> str:
     return f"• {who} {_hm(i.date) if i.date else ''}: {what}".replace("  :", ":")
 
 
-def card_text(b: Bundle, sessions: list, mac_online: bool) -> str:
+def head_line(b: Bundle) -> str:
+    """Первая строка карточки: сколько сообщений, от кого, какие вложения."""
     n = len(b.items)
     authors = sorted({i.from_name for i in b.items if i.from_name})
     counts = {}
@@ -186,6 +189,13 @@ def card_text(b: Bundle, sessions: list, mac_online: bool) -> str:
         head += " от " + ", ".join(authors[:5]) + (f" и ещё {len(authors) - 5}" if len(authors) > 5 else "")
     if media:
         head += f" — {media}"
+    if not n and b.instruction:
+        head = "📥 Задание без пересланных сообщений"
+    return head
+
+
+def card_text(b: Bundle, sessions: list, mac_online: bool) -> str:
+    head = head_line(b)
     instr = []
     for i in b.instruction:
         if i.kind == "text":

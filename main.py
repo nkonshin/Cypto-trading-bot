@@ -410,6 +410,7 @@ async def run_with_telegram(engine: TradingEngine) -> None:
         await app.start()
         await app.updater.start_polling()
         logger.info("Telegram бот запущен")
+        inbox_task = asyncio.create_task(telegram.inbox.loop(app.bot))   # входящие → сессии на Маке
         if main_user_id:
             try:                                         # кнопка «Меню» с командами копирования — только у админа
                 from telegram_ui.copy_panel import set_admin_menu
@@ -442,7 +443,7 @@ async def run_with_telegram(engine: TradingEngine) -> None:
             logger.info("Получен сигнал остановки")
         finally:
             await paper_trader.stop()
-            for task in (paper_task, monitor_task):
+            for task in (paper_task, monitor_task, inbox_task):
                 if task is not None:
                     task.cancel()
             await paper_db.close()
