@@ -28,3 +28,4 @@ research/data/
 
 # Серверный оверрайд compose — специфичен для VPS, в репозитории не нужен
 docker-compose.override.yml
+.superpowers/
