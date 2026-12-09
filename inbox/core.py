@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import time
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
 from inbox.store import Store
 
 QUIET = 2.5                  # с тишины после последнего сообщения — пачка собрана, показать карточку
+OPEN_IDLE = 30 * 60          # открытая пачка без движения дольше — новые сообщения начинают новую (её кнопки живы)
+NAME_MAX = 60                # имя новой сессии
 CARD_LIMIT = 3800            # Telegram: до 4096 символов в сообщении
 LINE_CHARS = 140
 PERM = 5 * 3600              # время в карточке — пермское
@@ -68,10 +71,32 @@ def is_instruction(item: Item) -> bool:
     return not item.forwarded and item.kind in ("text", "voice", "audio")
 
 
-def add_message(store: Store, chat_id: int, item: Item, now: Optional[float] = None) -> Bundle:
+def sanitize_name(name: str, limit: int = NAME_MAX) -> str:
+    """Имя сессии: без управляющих символов (уходит в iTerm как нажатия клавиш), без разметки, коротко."""
+    out = []
+    for ch in name or "":
+        if ch.isalnum() or ch in " -_.,()—–«»!?№+":
+            out.append(ch)
+        elif unicodedata.category(ch)[0] in "CZ" or ch in "/\\:*\"'<>|`$;&":
+            out.append(" ")
+    return " ".join("".join(out).split())[:limit].strip()
+
+
+def current_bundle(store: Store, chat_id: int, now: float) -> Bundle:
+    """Открытая пачка для нового сообщения: последняя незакрытая, если она не заброшена; иначе новая."""
+    b = store.open_bundle(chat_id)
+    if b is None or now - b.updated > OPEN_IDLE:
+        b = store.new_bundle(chat_id, now)
+    return b
+
+
+def add_message(store: Store, chat_id: int, item: Item, now: Optional[float] = None,
+                bid: Optional[str] = None) -> Bundle:
     now = now or time.time()
-    b = store.open_bundle(chat_id) or store.new_bundle(chat_id, now)
+    b = (store.load(bid) if bid else None) or current_bundle(store, chat_id, now)
     (b.instruction if is_instruction(item) else b.items).append(item)
+    if not item.forwarded and not is_instruction(item) and item.text.strip():
+        b.instruction.append(Item(kind="text", text=item.text, from_name=item.from_name, date=item.date))
     b.updated = now
     store.save(b)
     return b
@@ -85,9 +110,14 @@ def due_cards(store: Store, now: Optional[float] = None, quiet: float = QUIET) -
 
 
 def mark_card(store: Store, b: Bundle, msg_id: int, now: Optional[float] = None) -> Bundle:
-    b.card_msg_id, b.card_shown, b.status = msg_id, b.updated, "ready"
-    store.save(b)
-    return b
+    """Карточка по снимку b ушла. Пишем поверх СВЕЖЕЙ пачки (между чтением и записью нет await): сообщение,
+    дописанное, пока карточка отправлялась, не теряется, а card_shown = снимок — карточку переотправят."""
+    fresh = store.load(b.id) or b
+    fresh.card_msg_id, fresh.card_shown, fresh.offered = msg_id, b.updated, list(b.offered)
+    if fresh.status == "collecting":
+        fresh.status = "ready"
+    store.save(fresh)
+    return fresh
 
 
 def start_naming(store: Store, bid: str) -> Bundle:
@@ -100,11 +130,10 @@ def start_naming(store: Store, bid: str) -> Bundle:
 
 
 def auto_name(b: Bundle, now: Optional[float] = None) -> str:
-    words = " ".join(i.text for i in b.instruction if i.kind == "text").split()[:3]
+    words = sanitize_name(" ".join(i.text for i in b.instruction if i.kind == "text"), 200).split()[:3]
     if not words:
-        authors = [i.from_name for i in b.items if i.from_name]
-        words = authors[:1] or ["пересылка"]
-    return "TG " + " ".join(words)[:40] + " " + _hm(now or time.time())
+        words = ["пересылка"]
+    return sanitize_name("TG " + " ".join(words)[:40] + " " + _hm(now or time.time()))
 
 
 def choose(store: Store, bid: str, idx: Optional[int] = None, name: Optional[str] = None) -> Bundle:
@@ -117,13 +146,15 @@ def choose(store: Store, bid: str, idx: Optional[int] = None, name: Optional[str
             raise ValueError("кнопка устарела")
         b.target = {"type": "session", "name": b.offered[idx]}
     else:
-        b.target = {"type": "new", "name": (name or "").strip() or auto_name(b)}
+        b.target = {"type": "new", "name": sanitize_name(name or "") or auto_name(b)}
     store.enqueue(b)
     return b
 
 
 def cancel(store: Store, bid: str) -> Bundle:
     b = store.load(bid)
+    if b is None or b.status not in ("collecting", "ready", "naming", "failed", "queued"):
+        raise ValueError("пачка уже доставлена или отменена")
     b.status = "cancelled"
     store.save(b)
     store.unqueue(bid)

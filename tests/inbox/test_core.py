@@ -169,3 +169,46 @@ def test_stale_button_index_is_rejected(store):
     with pytest.raises(ValueError):
         choose(store, b.id, idx=5)
     assert store.load(b.id).status == "ready"
+
+
+# ---------- после ревью 09.12 ----------
+def test_mark_card_keeps_message_added_while_card_was_sending(store):
+    b = add_message(store, CHAT, fwd("раз"), T0)
+    card_buttons(b, SESSIONS)                                         # отрисовали по снимку b
+    add_message(store, CHAT, own("и сроки до пятницы"), T0 + 2.6)      # пока карточка отправлялась
+    mark_card(store, b, 7, T0 + 2.7)
+    fresh = store.load(b.id)
+    assert [i.text for i in fresh.instruction] == ["и сроки до пятницы"] and fresh.card_msg_id == 7
+    assert [x.id for x in due_cards(store, T0 + 2.6 + QUIET)] == [b.id]   # карточку обновить
+
+
+def test_new_session_name_is_sanitized_and_short(store):
+    b = add_message(store, CHAT, fwd("x"), T0)
+    b = choose(store, b.id, name="Ответ\x15rm -rf ~\n" + "я" * 300)
+    name = b.target["name"]
+    assert len(name) <= 60 and "\x15" not in name and "\n" not in name and name.startswith("Ответ")
+
+
+def test_cancel_only_open_or_queued(store):
+    from inbox.core import cancel
+    with pytest.raises(ValueError):
+        cancel(store, "нет-такой")
+    b = add_message(store, CHAT, fwd("x"), T0)
+    card_buttons(b, SESSIONS)
+    mark_card(store, b, 7, T0 + 3)
+    b = choose(store, b.id, idx=0)
+    assert cancel(store, b.id).status == "cancelled"
+    with pytest.raises(ValueError):
+        cancel(store, b.id)
+
+
+def test_forgotten_open_bundle_is_not_extended_after_30_min(store):
+    b1 = add_message(store, CHAT, fwd("утром"), T0)
+    b2 = add_message(store, CHAT, fwd("вечером"), T0 + 31 * 60)
+    assert b1.id != b2.id and [i.text for i in store.load(b1.id).items] == ["утром"]
+
+
+def test_caption_on_own_photo_is_also_the_instruction(store):
+    b = add_message(store, CHAT, own("сделай из этого скрина таблицу", kind="photo", file="files/1.jpg"), T0)
+    assert [i.kind for i in b.items] == ["photo"] and [i.text for i in b.instruction] == [
+        "сделай из этого скрина таблицу"]

@@ -34,9 +34,9 @@ cat > "$PLIST" <<EOF
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>10</integer>
-    <key>ProcessType</key><string>Background</string>
-    <key>StandardOutPath</key><string>$HOME/Library/Logs/tg-inbox.log</string>
-    <key>StandardErrorPath</key><string>$HOME/Library/Logs/tg-inbox.log</string>
+    <key>ProcessType</key><string>Standard</string>
+    <key>StandardOutPath</key><string>$HOME/Library/Logs/tg-inbox.err</string>
+    <key>StandardErrorPath</key><string>$HOME/Library/Logs/tg-inbox.err</string>
 </dict>
 </plist>
 EOF
@@ -44,4 +44,4 @@ plutil -lint "$PLIST" >/dev/null
 launchctl bootout "gui/$(id -u)/com.user.tg-inbox" 2>/dev/null || true
 sleep 1
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "агент входящих установлен: $D, журнал ~/Library/Logs/tg-inbox.log, папка ~/Inbox"
+echo "агент входящих установлен: $D, журнал ~/Library/Logs/tg-inbox.log (сбои — tg-inbox.err), папка ~/Inbox"

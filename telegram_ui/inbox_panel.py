@@ -26,6 +26,8 @@ MAX_DOWNLOAD = 20 * 1024 * 1024        # Bot API отдаёт файлы до 20
 MAC_FRESH = 90                         # с — агент на Маке «на связи»
 CLEANUP_EVERY = 3600
 EXT = {"photo": "jpg", "voice": "ogg", "video_note": "mp4", "video": "mp4", "audio": "mp3", "sticker": "webp"}
+UNSUPPORTED = {"contact": "контакт", "location": "геолокация", "venue": "место", "poll": "опрос", "dice": "кубик",
+               "game": "игра", "story": "история", "invoice": "счёт"}
 
 
 def _markup(rows) -> Optional[InlineKeyboardMarkup]:
@@ -84,32 +86,49 @@ class InboxPanel:
         now = self.clock()
         forwarded = getattr(m, "forward_origin", None) is not None
         b = self.store.open_bundle(chat_id)
-        if b is not None and b.status == "naming" and not forwarded and m.text:
+        if (b is not None and b.status == "naming" and now - b.updated <= core.OPEN_IDLE and not forwarded
+                and m.text):
             b = core.choose(self.store, b.id, name=m.text)
-            await m.reply_text(self._queued_text(b, now))
+            text = self._queued_text(b, now)
+            await m.reply_text(text)
+            if b.card_msg_id:                                   # убрать кнопки «Без имени / Отмена» у карточки
+                try:
+                    await context.bot.edit_message_text(text, chat_id=chat_id, message_id=b.card_msg_id)
+                except TelegramError:
+                    pass
             return
-        if b is None:
-            b = self.store.new_bundle(chat_id, now)
-        item = await self._item(m, context.bot, b.id, forwarded)
-        if item is not None:
-            core.add_message(self.store, chat_id, item, now)
+        item, media = self._parse(m, forwarded)
+        if item is None:
+            return                                              # своё неподдерживаемое — пачку не заводим
+        b = core.current_bundle(self.store, chat_id, now)
+        if media is not None:
+            await self._download(item, media, context.bot, b.id)
+        core.add_message(self.store, chat_id, item, now, bid=b.id)
 
-    async def _item(self, m, bot, bid: str, forwarded: bool) -> Optional[Item]:
+    def _parse(self, m, forwarded: bool):
+        """(Item, вложение для скачивания | None); (None, None) — нечего добавлять."""
         origin = getattr(m, "forward_origin", None)
         date = origin.date.timestamp() if forwarded and getattr(origin, "date", None) else m.date.timestamp()
         item = Item(text=m.text or m.caption or "", from_name=origin_name(origin) if forwarded else "Никита",
                     date=date, forwarded=forwarded)
-        media = None
-        if m.photo:
-            item.kind, media = "photo", max(m.photo, key=lambda p: p.file_size or 0)
-        else:
-            for kind in ("voice", "audio", "video_note", "video", "document", "sticker"):
-                obj = getattr(m, kind, None)
-                if obj is not None:
-                    item.kind, media = kind, obj
-                    break
-        if media is None:
-            return item if item.text else None
+        if getattr(m, "photo", None):
+            item.kind = "photo"
+            return item, max(m.photo, key=lambda p: p.file_size or 0)
+        for kind in ("voice", "audio", "video_note", "video", "document", "sticker"):
+            obj = getattr(m, kind, None)
+            if obj is not None:
+                item.kind = kind
+                return item, obj
+        if item.text:
+            return item, None
+        if forwarded:                                           # контакт, геолокация, опрос… — не терять молча
+            what = next((name for attr, name in UNSUPPORTED.items() if getattr(m, attr, None) is not None),
+                        "неподдерживаемое сообщение")
+            item.kind, item.note = "other", f"{what} — бот такое не пересылает, посмотри в Telegram"
+            return item, None
+        return None, None
+
+    async def _download(self, item: Item, media, bot, bid: str) -> None:
         item.duration = int(getattr(media, "duration", 0) or 0)
         item.file_name = getattr(media, "file_name", None) or ""
         if item.kind == "sticker" and not item.text:
@@ -117,7 +136,7 @@ class InboxPanel:
         size = getattr(media, "file_size", 0) or 0
         if size > MAX_DOWNLOAD:
             item.note = f"{size / 1048576:.0f} МБ — больше 20 МБ, бот скачать не может, перешли файл вручную"
-            return item
+            return
         d = self.store.files_dir(bid)
         n = len(os.listdir(d)) + 1
         ext = EXT.get(item.kind) or (os.path.splitext(item.file_name)[1].lstrip(".") or "bin")
@@ -129,7 +148,6 @@ class InboxPanel:
         except TelegramError as e:
             log.warning("скачивание %s: %r", item.kind, e)
             item.note = f"не скачался: {e}"
-        return item
 
     # ---------- карточки и результаты ----------
     async def tick(self, bot, now: Optional[float] = None) -> None:
@@ -137,36 +155,49 @@ class InboxPanel:
         sessions = self.store.sessions()
         online = self.mac_online(now)
         for b in core.due_cards(self.store, now):
-            rows = core.card_buttons(b, sessions)
-            text = core.card_text(b, sessions, online)
-            if b.card_msg_id:
-                try:
-                    await bot.delete_message(chat_id=b.chat_id, message_id=b.card_msg_id)
-                except TelegramError:
-                    pass
-            sent = await bot.send_message(chat_id=b.chat_id, text=text, reply_markup=_markup(rows))
-            core.mark_card(self.store, b, sent.message_id, now)
-        for res in self.store.results():
-            b = core.apply_result(self.store, res)
-            if b is None or not b.card_msg_id:
-                continue
-            rows = None
-            if res.get("ok"):
-                text = f"{core.head_line(b)}\n\n✅ {res.get('text', 'Доставлено')}"
-                if res.get("path"):
-                    text += f"\nФайлы: {res['path']}"
-            else:
-                text = f"{core.head_line(b)}\n\n❌ Не доставлено: {res.get('text', 'ошибка')}\nВыбери другую сессию:"
-                rows = core.card_buttons(b, sessions)
-                self.store.save(b)
             try:
-                await bot.edit_message_text(text, chat_id=b.chat_id, message_id=b.card_msg_id,
-                                            reply_markup=_markup(rows))
-            except TelegramError as e:
-                log.warning("карточка %s: %r", b.id, e)
+                await self._send_card(bot, b, sessions, online, now)
+            except Exception:
+                log.exception("карточка %s", b.id)             # одна сломанная карточка не держит остальные
+        for res in self.store.results():
+            try:
+                await self._apply(bot, res, sessions)
+            except Exception:
+                log.exception("результат %s", res.get("id"))
         if now - self._cleaned > CLEANUP_EVERY:
             self._cleaned = now
             self.store.cleanup(now)
+
+    async def _send_card(self, bot, b, sessions: list, online: bool, now: float) -> None:
+        rows = core.card_buttons(b, sessions)
+        text = core.card_text(b, sessions, online)
+        if b.card_msg_id:
+            try:
+                await bot.delete_message(chat_id=b.chat_id, message_id=b.card_msg_id)
+            except TelegramError:
+                pass
+        sent = await bot.send_message(chat_id=b.chat_id, text=text, reply_markup=_markup(rows))
+        core.mark_card(self.store, b, sent.message_id, now)
+
+    async def _apply(self, bot, res: dict, sessions: list) -> None:
+        """Итог с Мака → карточка: ✅ доставлено (папка на Маке) или ❌ причина и снова кнопки сессий."""
+        b = core.apply_result(self.store, res)
+        if b is None or not b.card_msg_id:
+            return
+        rows = None
+        if res.get("ok"):
+            text = f"{core.head_line(b)}\n\n✅ {res.get('text', 'Доставлено')}"
+            if res.get("path"):
+                text += f"\nФайлы: {res['path']}"
+        else:
+            text = f"{core.head_line(b)}\n\n❌ Не доставлено: {res.get('text', 'ошибка')}\nВыбери другую сессию:"
+            rows = core.card_buttons(b, sessions)
+            self.store.save(b)
+        try:
+            await bot.edit_message_text(text, chat_id=b.chat_id, message_id=b.card_msg_id,
+                                        reply_markup=_markup(rows))
+        except TelegramError as e:
+            log.warning("карточка %s: %r", b.id, e)
 
     async def loop(self, bot, every: float = 1.0) -> None:
         while True:

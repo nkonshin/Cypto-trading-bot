@@ -222,3 +222,77 @@ def test_queue_card_says_when_mac_is_asleep(store):
     u = cb(button(card, "Кортрос"))
     run(p.on_callback(u, ctx(bot)))
     assert "доставлю, когда проснётся" in u.callback_query.edit_message_text.call_args[0][0]
+
+
+# ---------- после ревью 09.12 ----------
+def test_instruction_sent_while_card_is_being_sent_is_not_lost(store):
+    p, bot = panel(store), FakeBot()
+    run(p.on_message(msg(text="раз", origin=user_origin()), ctx(bot)))
+    real = bot.send_message
+
+    async def slow_send(chat_id, text, reply_markup=None, **kw):
+        await p.on_message(msg(text="и сроки до пятницы"), ctx(bot))      # Никита дописал в этот момент
+        return await real(chat_id, text, reply_markup=reply_markup)
+    bot.send_message = slow_send
+    run(p.tick(bot, now=store.open_bundle(ADMIN).updated + 3))
+    b = store.open_bundle(ADMIN)
+    assert [i.text for i in b.instruction] == ["и сроки до пятницы"]
+    bot.send_message = real
+    run(p.tick(bot, now=b.updated + 3))
+    assert "«и сроки до пятницы»" in bot.sent[-1].text
+
+
+def test_one_broken_card_does_not_block_results(store):
+    p, bot = panel(store), FakeBot()
+    b1, card = _card(p, store, bot)
+    run(p.on_callback(cb(button(card, "Кортрос")), ctx(bot)))
+    run(p.on_message(msg(text="вторая", origin=user_origin()), ctx(bot)))
+    with open(os.path.join(store.root, "results", b1.id + ".json"), "w") as f:
+        json.dump({"id": b1.id, "ok": True, "text": "Доставлено в «Кортрос»", "at": T0 + 9}, f)
+
+    async def broken(*a, **kw):
+        raise RuntimeError("telegram down")
+    bot.send_message = broken
+    run(p.tick(bot, now=store.open_bundle(ADMIN).updated + 3))
+    assert store.load(b1.id).status == "delivered"
+
+
+def test_forwarded_contact_or_location_is_kept_as_unsupported_item(store):
+    p, bot = panel(store), FakeBot()
+    m = msg(origin=user_origin())
+    m.message.location = SimpleNamespace(latitude=58.0, longitude=56.2)
+    run(p.on_message(m, ctx(bot)))
+    (it,) = store.open_bundle(ADMIN).items
+    assert it.kind == "other" and "геолокация" in it.note
+
+
+def test_own_unsupported_message_does_not_create_empty_bundle(store):
+    p, bot = panel(store), FakeBot()
+    m = msg()
+    m.message.location = SimpleNamespace(latitude=58.0, longitude=56.2)
+    run(p.on_message(m, ctx(bot)))
+    assert store.open_bundle(ADMIN) is None
+
+
+def test_very_long_name_reply_stays_within_telegram_limit(store):
+    p, bot = panel(store), FakeBot()
+    b, _ = _card(p, store, bot)
+    run(p.on_callback(cb(f"inbox:new:{b.id}"), ctx(bot)))
+    m = msg(text="Имя " + "длинное " * 700)
+    run(p.on_message(m, ctx(bot)))
+    assert len(m.message.reply_text.call_args[0][0]) <= 4096 and len(store.load(b.id).target["name"]) <= 60
+
+
+def test_handler_filters_skip_commands_and_group_chats(store):
+    from telegram import Chat, Message, MessageEntity, Update, User
+    (h, group), _ = panel(store).handlers()
+    assert group == -1
+    me = User(id=ADMIN, first_name="N", is_bot=False)
+    when = dt.datetime.fromtimestamp(T0, dt.timezone.utc)
+
+    def upd(text, chat_type="private", entities=None):
+        m = Message(1, when, Chat(ADMIN, chat_type), from_user=me, text=text, entities=entities)
+        return Update(1, message=m)
+    assert h.check_update(upd("привет"))
+    assert not h.check_update(upd("/copy", entities=[MessageEntity("bot_command", 0, 5)]))
+    assert not h.check_update(upd("привет", chat_type="group"))
