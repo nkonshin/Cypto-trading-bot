@@ -400,3 +400,25 @@ def test_heartbeat_and_queue_work_when_claude_agents_fails(env):
 def test_ssh_keepalive_for_wake_from_sleep():
     from inbox.mac_agent import SSH_OPTS
     assert "ServerAliveInterval=5" in SSH_OPTS and "ServerAliveCountMax=2" in SSH_OPTS
+
+
+def test_transcription_errors_are_short_and_missing_file_is_named(env):
+    agent, remote, run, heard, _, tmp_path = env
+
+    def noisy(path):
+        raise RuntimeError("Failed to load audio: ffmpeg version 7.1.1\n  built with clang\n" + "x" * 3000
+                           + "\nError opening input files: Invalid data found")
+    agent.whisper = noisy
+    b = bundle(target={"type": "session", "name": "Кортрос"})
+    queue(remote, b, files=("02_photo.jpg",))                         # голосовое не скачалось
+    agent.tick()
+    (d,) = [x for x in os.listdir(tmp_path / "Inbox") if not x.startswith(".")]
+    md = open(tmp_path / "Inbox" / d / "bundle.md").read()
+    assert "(файл не скачался)" in md and "ffmpeg version" not in md and len(md) < 3000
+    b2 = bundle(target={"type": "session", "name": "Кортрос"})
+    b2.id = "1209-120020-ef56"
+    queue(remote, b2)
+    agent.tick()
+    md2 = open([tmp_path / "Inbox" / x / "bundle.md" for x in os.listdir(tmp_path / "Inbox")
+                if not x.startswith(".") and open(tmp_path / "Inbox" / x / ".id").read() == b2.id][0]).read()
+    assert "не расшифровалось: Error opening input files: Invalid data found" in md2 and "x" * 100 not in md2

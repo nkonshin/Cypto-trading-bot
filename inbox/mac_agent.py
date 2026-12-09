@@ -303,11 +303,16 @@ class Agent:
         transcripts = {}
         for it in (b.get("items") or []) + (b.get("instruction") or []):
             if it.get("kind") in AUDIO_KINDS and it.get("file") and it["file"] not in transcripts:
+                path = os.path.join(dest, it["file"])
+                if not os.path.exists(path):
+                    transcripts[it["file"]] = "(файл не скачался)"
+                    continue
                 try:
-                    transcripts[it["file"]] = (self.whisper(os.path.join(dest, it["file"])) or "").strip()
+                    transcripts[it["file"]] = (self.whisper(path) or "").strip()
                 except Exception as e:
                     log.warning("whisper %s: %r", it["file"], e)
-                    transcripts[it["file"]] = f"(не расшифровалось: {e})"
+                    last = [ln.strip() for ln in str(e).splitlines() if ln.strip()][-1:] or [type(e).__name__]
+                    transcripts[it["file"]] = f"(не расшифровалось: {last[0][:150]})"
         md_path = os.path.join(dest, "bundle.md")
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(render_md(b, transcripts, dest))
