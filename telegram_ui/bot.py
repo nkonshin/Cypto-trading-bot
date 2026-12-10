@@ -2594,7 +2594,7 @@ class TelegramBot:
         for handler in CopyPanel(self._is_admin).handlers():
             self._app.add_handler(handler)
 
-        # Входящие: пересланное админом → сессии Claude Code на Маке (inbox/). Сообщения — в группе -1, раньше
+        # Входящие: пересланное админом → чаты Codex на Маке (inbox/). Сообщения — в группе -1, раньше
         # общего текстового обработчика; кнопки ^inbox: — раньше общего CallbackQueryHandler
         import os as _os
         from inbox.store import Store

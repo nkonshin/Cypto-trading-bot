@@ -11,8 +11,8 @@ PY="${PY:-$HOME/.pyenv/versions/3.12.4/bin/python}"
 
 mkdir -p "$D/app/inbox" "$HOME/Inbox" "$HOME/Library/Logs"
 [ -x "$D/venv/bin/python" ] || "$PY" -m venv "$D/venv"
-"$D/venv/bin/pip" install -q --disable-pip-version-check "mlx-whisper==0.4.3"
-cp "$REPO"/inbox/__init__.py "$REPO"/inbox/core.py "$REPO"/inbox/store.py "$REPO"/inbox/mac_agent.py "$D/app/inbox/"
+"$D/venv/bin/pip" install -q --disable-pip-version-check "mlx-whisper==0.4.3" "websockets==15.0.1"
+cp "$REPO"/inbox/__init__.py "$REPO"/inbox/core.py "$REPO"/inbox/store.py "$REPO"/inbox/mac_agent.py "$REPO"/inbox/codex_threads.py "$D/app/inbox/"
 
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

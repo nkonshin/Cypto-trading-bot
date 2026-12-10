@@ -1,4 +1,4 @@
-"""Входящие: пересланные админом сообщения → пачка → кнопка сессии Claude Code на Маке (inbox/, docs/inbox.md).
+"""Входящие: пересланные админом сообщения → пачка → кнопка чаты Codex на Маке (inbox/, docs/inbox.md).
 
 Только админ. Обработчик сообщений — в группе -1 (раньше общего текстового), молчит, пока идёт добавление
 пользователя (`admin_action`). Пересланное — содержимое пачки, своё — указание (текст/голос) или содержимое
@@ -85,18 +85,6 @@ class InboxPanel:
         chat_id = update.effective_chat.id
         now = self.clock()
         forwarded = getattr(m, "forward_origin", None) is not None
-        b = self.store.open_bundle(chat_id)
-        if (b is not None and b.status == "naming" and now - b.updated <= core.OPEN_IDLE and not forwarded
-                and m.text):
-            b = core.choose(self.store, b.id, name=m.text)
-            text = self._queued_text(b, now)
-            await m.reply_text(text)
-            if b.card_msg_id:                                   # убрать кнопки «Без имени / Отмена» у карточки
-                try:
-                    await context.bot.edit_message_text(text, chat_id=chat_id, message_id=b.card_msg_id)
-                except TelegramError:
-                    pass
-            return
         item, media = self._parse(m, forwarded)
         if item is None:
             return                                              # своё неподдерживаемое — пачку не заводим
@@ -209,9 +197,7 @@ class InboxPanel:
 
     # ---------- кнопки ----------
     def _queued_text(self, b, now: float) -> str:
-        where = (f"новая сессия «{b.target['name']}» (вкладка iTerm)" if b.target["type"] == "new"
-                 else f"«{b.target['name']}»")
-        text = f"{core.head_line(b)}\n\n📤 В очереди → {where}."
+        text = f"{core.head_line(b)}\n\n📤 В очереди → «{b.target['name']}»."
         if not self.mac_online(now):
             text += "\n💤 Мак не на связи — доставлю, когда проснётся."
         return text
@@ -228,14 +214,15 @@ class InboxPanel:
             if action == "to":
                 b = core.choose(self.store, bid, idx=int(parts[3]))
                 text, rows = self._queued_text(b, now), None
-            elif action == "auto":
-                b = core.choose(self.store, bid, name=None)
-                text, rows = self._queued_text(b, now), None
-            elif action == "new":
-                b = core.start_naming(self.store, bid)
-                text = (f"{core.head_line(b)}\n\nКак назвать новую сессию? Напиши имя одним сообщением "
-                        f"или нажми «Без имени».")
-                rows = core.naming_buttons(b)
+            elif action in ("refresh", "new", "auto"):
+                b = self.store.load(bid)
+                if not b or b.status not in ("collecting", "ready", "naming", "failed"):
+                    raise ValueError("карточка устарела")
+                b.status = "ready"
+                sessions = self.store.sessions()
+                rows = core.card_buttons(b, sessions)
+                text = core.card_text(b, sessions, self.mac_online(now))
+                self.store.save(b)
             elif action == "cancel":
                 b = core.cancel(self.store, bid)
                 text, rows = f"{core.head_line(b)}\n\n✖️ Отменено.", None

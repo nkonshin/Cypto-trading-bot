@@ -18,7 +18,6 @@ NAME_MAX = 60                # имя новой сессии
 CARD_LIMIT = 3800            # Telegram: до 4096 символов в сообщении
 LINE_CHARS = 140
 PERM = 5 * 3600              # время в карточке — пермское
-HIDE = ("Входящие",)         # служебные сессии — не адресаты
 MEDIA_NAMES = {"photo": "фото", "voice": "голосовое", "audio": "аудио", "video_note": "кружок",
                "video": "видео", "document": "файл", "sticker": "стикер", "other": "вложение"}
 
@@ -120,33 +119,13 @@ def mark_card(store: Store, b: Bundle, msg_id: int, now: Optional[float] = None)
     return fresh
 
 
-def start_naming(store: Store, bid: str) -> Bundle:
+def choose(store: Store, bid: str, idx: int) -> Bundle:
     b = store.load(bid)
     if b is None or b.status not in ("collecting", "ready", "failed"):
         raise ValueError("пачка уже отправлена или отменена")
-    b.status = "naming"
-    store.save(b)
-    return b
-
-
-def auto_name(b: Bundle, now: Optional[float] = None) -> str:
-    words = sanitize_name(" ".join(i.text for i in b.instruction if i.kind == "text"), 200).split()[:3]
-    if not words:
-        words = ["пересылка"]
-    return sanitize_name("TG " + " ".join(words)[:40] + " " + _hm(now or time.time()))
-
-
-def choose(store: Store, bid: str, idx: Optional[int] = None, name: Optional[str] = None) -> Bundle:
-    """Кнопка сессии (idx — индекс в offered) или новая сессия (name)."""
-    b = store.load(bid)
-    if b is None or b.status not in ("collecting", "ready", "naming", "failed"):
-        raise ValueError("пачка уже отправлена или отменена")
-    if idx is not None:
-        if not 0 <= idx < len(b.offered):
-            raise ValueError("кнопка устарела")
-        b.target = {"type": "session", "name": b.offered[idx]}
-    else:
-        b.target = {"type": "new", "name": sanitize_name(name or "") or auto_name(b)}
+    if not 0 <= idx < len(b.offered) or not isinstance(b.offered[idx], dict):
+        raise ValueError("обнови карточку и выбери чат Codex")
+    b.target = dict(b.offered[idx])
     store.enqueue(b)
     return b
 
@@ -254,17 +233,17 @@ def card_text(b: Bundle, sessions: list, mac_online: bool) -> str:
 
 
 def card_buttons(b: Bundle, sessions: list) -> list:
-    """Кнопки: живые сессии (именованные по алфавиту, безымянные desktop-* в конце, ⏳ — занята), новая, отмена.
-    Порядок имён сохраняется в пачке: callback несёт только индекс (лимит Telegram — 64 байта)."""
-    named = [s for s in sessions if s.get("name") and s["name"] not in HIDE]
-    named.sort(key=lambda s: (s["name"].startswith("desktop-"), s["name"].casefold()))
-    b.offered = [s["name"] for s in named]
-    btns = [((("⏳ " if s.get("status") == "busy" else "") + s["name"])[:40], f"inbox:to:{b.id}:{k}")
-            for k, s in enumerate(named)]
-    rows = [btns[k:k + 2] for k in range(0, len(btns), 2)]
-    rows.append([("🆕 Новая сессия", f"inbox:new:{b.id}"), ("✖️ Отмена", f"inbox:cancel:{b.id}")])
+    """Each button retains its original Codex UUID even if the chat is renamed."""
+    from collections import Counter
+    chats = [s for s in sessions if s.get("id") and s.get("name")]
+    labels = [s["name"][:40] for s in chats]
+    counts = Counter(labels)
+    b.offered = [{"type": "codex", "id": s["id"], "name": s["name"]} for s in chats]
+    buttons = []
+    for index, (chat, label) in enumerate(zip(chats, labels)):
+        if counts[label] > 1:
+            label = f"{label[:30]} · {chat['id'][-6:]}"
+        buttons.append((label, f"inbox:to:{b.id}:{index}"))
+    rows = [buttons[k:k + 2] for k in range(0, len(buttons), 2)]
+    rows.append([("Обновить чаты", f"inbox:refresh:{b.id}"), ("✖️ Отмена", f"inbox:cancel:{b.id}")])
     return rows
-
-
-def naming_buttons(b: Bundle) -> list:
-    return [[("Без имени", f"inbox:auto:{b.id}"), ("✖️ Отмена", f"inbox:cancel:{b.id}")]]

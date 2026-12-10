@@ -12,8 +12,8 @@ from inbox.store import Store
 
 ADMIN, OTHER = 208210577, 111
 T0 = 1_800_000_000.0
-SESSIONS = [{"name": "Кортрос", "kind": "interactive", "status": "idle"},
-            {"name": "REHAU", "kind": "interactive", "status": "busy"}]
+SESSIONS = [{"id": "00000000-0000-4000-8000-000000000001", "name": "Кортрос"},
+            {"id": "00000000-0000-4000-8000-000000000002", "name": "REHAU"}]
 
 
 @pytest.fixture
@@ -127,7 +127,7 @@ def test_card_after_quiet_then_resent_at_bottom_when_bundle_changes(store):
     (card,) = bot.sent
     assert "1 сообщение от Иван Петров" in card.text
     labels = [b.text for row in card.markup.inline_keyboard for b in row]
-    assert labels == ["⏳ REHAU", "Кортрос", "🆕 Новая сессия", "✖️ Отмена"]
+    assert labels == ["Кортрос", "REHAU", "Обновить чаты", "✖️ Отмена"]
     run(p.on_message(msg(text="ответь им"), ctx(bot)))
     run(p.tick(bot, now=store.open_bundle(ADMIN).updated + 3))
     assert bot.deleted == [card.message_id] and "«ответь им»" in bot.sent[-1].text
@@ -155,7 +155,7 @@ def test_choose_session_button_queues_for_mac(store):
     data = button(card, "Кортрос")
     u = cb(data)
     run(p.on_callback(u, ctx(bot)))
-    assert store.load(b.id).target == {"type": "session", "name": "Кортрос"}
+    assert store.load(b.id).target == {"type": "codex", **SESSIONS[0]}
     assert os.path.exists(os.path.join(store.root, "queue", b.id))
     assert "В очереди → «Кортрос»" in u.callback_query.edit_message_text.call_args[0][0]
     u2 = cb(data, uid=OTHER)
@@ -164,33 +164,6 @@ def test_choose_session_button_queues_for_mac(store):
     u3 = cb(data)                                                        # повторное нажатие
     run(p.on_callback(u3, ctx(bot)))
     assert "уже" in u3.callback_query.answer.call_args[0][0]
-
-
-def test_new_session_asks_name_then_takes_next_text(store):
-    p, bot = panel(store), FakeBot()
-    b, card = _card(p, store, bot)
-    u = cb(f"inbox:new:{b.id}")
-    run(p.on_callback(u, ctx(bot)))
-    assert "Как назвать" in u.callback_query.edit_message_text.call_args[0][0]
-    m = msg(text="Кортрос — ответ Анне")
-    run(p.on_message(m, ctx(bot)))
-    b = store.load(b.id)
-    assert b.target == {"type": "new", "name": "Кортрос — ответ Анне"} and b.status == "queued"
-    assert b.instruction == []                                           # имя — не указание
-    assert "новая сессия «Кортрос — ответ Анне»" in m.message.reply_text.call_args[0][0]
-
-
-def test_new_session_without_name_and_cancel(store):
-    p, bot = panel(store), FakeBot()
-    b, _ = _card(p, store, bot)
-    run(p.on_callback(cb(f"inbox:new:{b.id}"), ctx(bot)))
-    u = cb(f"inbox:auto:{b.id}")
-    run(p.on_callback(u, ctx(bot)))
-    assert store.load(b.id).target["name"].startswith("TG ")
-    b2, _ = _card(p, store, bot)
-    u = cb(f"inbox:cancel:{b2.id}")
-    run(p.on_callback(u, ctx(bot)))
-    assert store.load(b2.id).status == "cancelled" and "Отменено" in u.callback_query.edit_message_text.call_args[0][0]
 
 
 def test_results_from_mac_update_the_card(store):
@@ -272,15 +245,6 @@ def test_own_unsupported_message_does_not_create_empty_bundle(store):
     m.message.location = SimpleNamespace(latitude=58.0, longitude=56.2)
     run(p.on_message(m, ctx(bot)))
     assert store.open_bundle(ADMIN) is None
-
-
-def test_very_long_name_reply_stays_within_telegram_limit(store):
-    p, bot = panel(store), FakeBot()
-    b, _ = _card(p, store, bot)
-    run(p.on_callback(cb(f"inbox:new:{b.id}"), ctx(bot)))
-    m = msg(text="Имя " + "длинное " * 700)
-    run(p.on_message(m, ctx(bot)))
-    assert len(m.message.reply_text.call_args[0][0]) <= 4096 and len(store.load(b.id).target["name"]) <= 60
 
 
 def test_handler_filters_skip_commands_and_group_chats(store):

@@ -4,8 +4,8 @@ import os
 
 import pytest
 
-from inbox.core import (CARD_LIMIT, QUIET, Item, add_message, apply_result, auto_name, card_buttons, card_text,
-                        choose, due_cards, mark_card, start_naming)
+from inbox.core import (CARD_LIMIT, QUIET, Item, add_message, apply_result, card_buttons, card_text,
+                        choose, due_cards, mark_card)
 from inbox.store import Store
 
 CHAT = 208210577
@@ -25,12 +25,8 @@ def own(text="", kind="text", **kw):
     return Item(kind=kind, text=text, from_name="Никита", date=T0, forwarded=False, **kw)
 
 
-SESSIONS = [{"name": "Кортрос", "kind": "interactive", "status": "idle"},
-            {"name": "desktop-3b", "kind": "interactive", "status": "idle"},
-            {"name": "REHAU", "kind": "interactive", "status": "busy"},
-            {"name": "Горбилет", "kind": "interactive", "status": "idle"},
-            {"name": "Входящие", "kind": "interactive", "status": "idle"},
-            {"name": "ТБанк CVM", "kind": "background", "status": "idle"}]
+SESSIONS = [{"id": "00000000-0000-4000-8000-000000000001", "name": "Кортрос"},
+            {"id": "00000000-0000-4000-8000-000000000002", "name": "REHAU"}]
 
 
 def test_forwards_are_messages_and_own_text_is_the_instruction(store):
@@ -111,29 +107,9 @@ def test_buttons_named_sessions_first_busy_marked_short_callbacks(store):
     mark_card(store, b, 7, T0 + 3)                          # карточка ушла — порядок кнопок сохранён
     flat = [btn for row in rows for btn in row]
     labels = [lbl for lbl, _ in flat]
-    assert labels[:5] == ["⏳ REHAU", "Горбилет", "Кортрос", "ТБанк CVM", "desktop-3b"]   # по алфавиту, безымянные — в конце
-    assert "Входящие" not in labels
-    assert labels[-2:] == ["🆕 Новая сессия", "✖️ Отмена"]
+    assert labels == ["Кортрос", "REHAU", "Обновить чаты", "✖️ Отмена"]
     assert all(len(data.encode()) <= 64 for _, data in flat)
-    assert store.load(b.id).offered[-1] == "desktop-3b"       # индексы кнопок → имена сохранены
-
-
-def test_choose_session_by_index_and_new_session_by_name(store):
-    b = add_message(store, CHAT, fwd("x"), T0)
-    card_buttons(b, SESSIONS)
-    mark_card(store, b, 7, T0 + 3)
-    b = store.load(b.id)
-    i = b.offered.index("Кортрос")
-    assert choose(store, b.id, idx=i).target == {"type": "session", "name": "Кортрос"}
-    b2 = add_message(store, CHAT, own("проанализируй переписку с Дашей"), T0 + 5)
-    start_naming(store, b2.id)
-    assert store.open_bundle(CHAT).status == "naming"
-    assert choose(store, b2.id, name="Даша переписка").target == {"type": "new", "name": "Даша переписка"}
-
-
-def test_auto_name_from_instruction(store):
-    b = add_message(store, CHAT, own("проанализируй переписку с Дашей про отпуск"), T0)
-    assert auto_name(b, T0).startswith("TG проанализируй переписку с")
+    assert choose(store, b.id, idx=0).target == {"type": "codex", **SESSIONS[0]}
 
 
 def test_result_marks_bundle_and_cleanup_removes_old(store):
@@ -180,13 +156,6 @@ def test_mark_card_keeps_message_added_while_card_was_sending(store):
     fresh = store.load(b.id)
     assert [i.text for i in fresh.instruction] == ["и сроки до пятницы"] and fresh.card_msg_id == 7
     assert [x.id for x in due_cards(store, T0 + 2.6 + QUIET)] == [b.id]   # карточку обновить
-
-
-def test_new_session_name_is_sanitized_and_short(store):
-    b = add_message(store, CHAT, fwd("x"), T0)
-    b = choose(store, b.id, name="Ответ\x15rm -rf ~\n" + "я" * 300)
-    name = b.target["name"]
-    assert len(name) <= 60 and "\x15" not in name and "\n" not in name and name.startswith("Ответ")
 
 
 def test_cancel_only_open_or_queued(store):
